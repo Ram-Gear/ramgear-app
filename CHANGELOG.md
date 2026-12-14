@@ -2,6 +2,15 @@
 
 The revision number lives in `js/version.js` (see README › *Revision number*).
 
+## Rev 1.11 – 2026-12-14 (build 2026-12-14.2) – tablets must be approved before they get company data
+
+- **New:** connecting a tablet to the company cloud (first-run **Connect to company cloud**, or Admin › Cloud sync › **Connect this tablet**) now needs an Admin's approval. The tablet shows **Waiting for approval** (code box, Check again, Cancel). Admins see **Admin › Connection requests** (badge on the ☁ button), tap **Issue code** (6 digits, shown once with Copy, single use, 10 minutes, 5 wrong tries cancel it) and pass it on themselves. The owner gets an e-mail notice (who, which tablet, when, IP; never a code) when the Resend secrets are set.
+- **Enforced by the database, not just the app:** each tablet sends its own random device key (header `x-rg-device`); `is_member()`, `is_admin()` and `can_edit()` (so every QC table, form check-out and the photo/PDF bucket) also require that key to be approved, not revoked and not banned. Migration `005_connection_approval.sql` (undo: `_down`), rg-admin function updated. Cardfile and Change Gear are gated only when switched on in `rg_gate` (default off until those apps send the header).
+- **Bans:** by account/username, e-mail, Tablet ID or device (IP optional); refused even with a valid code, waiting requests auto-denied, generic message only. **Banned** list with Unban, **Approved tablets** list with Revoke. Everything is written to the audit log.
+- **Bootstrap / recovery:** when an Admin asks and no Admin tablet is approved yet, the code is e-mailed to the owner (NOTIFY_EMAIL) instead. Recovery from the SQL editor: `select public.rg_recover_approve('<username>');`.
+- After this update every tablet asks for approval once (☁ **Needs approval** – tap it). The local-only first run (no cloud) is unchanged.
+- Tested on a local copy only (Postgres 17 + PostgREST + the rg-admin function in Deno, local sign-in/storage/e-mail stand-ins): 104 + 15 server tests and 36 browser checks passed. Nothing was run against the live project.
+
 ## Rev 1.10.6 – 2026-12-14 (build 2026-12-14.1) – first-run "Connect to company cloud" can no longer hang
 
 - **Bug:** on a new tablet, **Connect to company cloud** signed in, then showed "Connecting… Working… keep this screen open" and never moved on; a manual browser refresh reached the sign-in screen. **Cause:** the join downloads the whole company (accounts, customers, jobs, then every photo and PDF, one after another) behind a screen with no progress, no time limit and no Cancel. The user accounts arrive first and are saved on the tablet, so when any one request stalled (weak Wi-Fi, a photo download that never answered) the screen waited forever, and a refresh then found accounts on the tablet and showed the sign-in screen with the rest half-downloaded. A stalled request also kept the sync marked as running, so later syncs just waited on it.

@@ -375,3 +375,17 @@ h2.card-title { word-break: break-word; }
 .pv-count{margin:0;text-align:center;font-weight:700;color:var(--navy);font-size:17px}
 .pv-cap{margin:0}
 .pv-meta{margin:0}
+
+/* Rev 1.11: connection approval (waiting screen, Admin › Connection requests, ☁ badge) */
+.badge.warn{background:#fff4e0;color:#7a4a00;border:1px solid #f0c67a}
+.badge[hidden]{display:none}
+.chip-badge{display:inline-block;min-width:20px;height:20px;line-height:20px;margin-left:4px;padding:0 6px;border-radius:10px;background:#f0c36d;color:#1D2B33;font-size:12px;font-weight:800;text-align:center}
+.cloud-chip.has-req{border-color:#f0c36d}
+dialog.join-wait .infobar{margin:8px 0 12px}
+.code-input{font-size:28px !important;letter-spacing:8px;text-align:center;font-variant-numeric:tabular-nums;max-width:240px}
+.code-big{font:800 44px/1.1 ui-monospace,Menlo,Consolas,monospace;letter-spacing:6px;color:#2E7386;background:#EAF7EA;border:2px solid #2E7386;border-radius:12px;padding:14px 10px;text-align:center;margin:8px 0 14px;user-select:all}
+.conn-h{display:flex;align-items:center;gap:10px;margin:18px 0 8px;font-size:17px;color:var(--steel)}
+.conn-h .btn.right{margin-left:auto}
+.tbl.conn tr.req-pending td{background:#fffaf0}
+.tbl.conn .uactions{display:flex;gap:6px;flex-wrap:wrap}
+

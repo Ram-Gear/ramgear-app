@@ -418,10 +418,14 @@
   }
   /* ---------- cloud sync (Rev 1.2) ---------- */
   const syncText = s => !s.enabled ? '' : s.running ? '☁ Syncing…' : !s.online ? `☁ Offline${s.pending ? ` · ${s.pending} change${s.pending === 1 ? '' : 's'} waiting` : ''}`
-    : s.problem === 'reset' ? '☁ Cloud empty – re-upload needed' : s.problem === 'nomember' ? '☁ Cloud account missing' : s.problem === 'disabled' ? '☁ Cloud account disabled' : s.problem === 'signin' ? '☁ Sign in again' : s.lastError ? '☁ Sync problem' : s.pending ? `☁ ${s.pending} to sync` : s.lastSyncAt ? `☁ Synced ${new Date(s.lastSyncAt).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'})}` : '☁ Connected';
+    : s.problem === 'reset' ? '☁ Cloud empty – re-upload needed' : s.problem === 'nomember' ? '☁ Cloud account missing' : s.problem === 'disabled' ? '☁ Cloud account disabled' : s.problem === 'signin' ? '☁ Sign in again' : s.problem === 'approval' ? '☁ Needs approval' : s.problem === 'banned' ? '☁ Not allowed' : s.lastError ? '☁ Sync problem' : s.pending ? `☁ ${s.pending} to sync` : s.lastSyncAt ? `☁ Synced ${new Date(s.lastSyncAt).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'})}` : '☁ Connected';
   function renderCloudChip(s) {
     const c = $('#cloudChip'); if (!c) return;
-    c.hidden = !s.enabled || !USER; c.textContent = syncText(s);
+    c.hidden = !s.enabled || !USER;
+    const nReq = USER && isAdmin() && s.connPending > 0 ? s.connPending : 0;   // Rev 1.11: connection requests waiting (Admins)
+    c.innerHTML = esc(syncText(s)) + (nReq ? ` <span class="chip-badge" title="${nReq} connection request${nReq === 1 ? '' : 's'} waiting">${nReq}</span>` : '');
+    c.classList.toggle('has-req', !!nReq);
+    const cb = $('#connCountBadge'); if (cb) { cb.textContent = `${nReq} waiting`; cb.hidden = !nReq; }
     c.classList.toggle('bad', !!s.lastError); c.classList.toggle('off', !s.online); c.title = s.lastError || 'Cloud sync';
     const line = $('#cloudStatus'); if (line) line.textContent = syncText(s) + (s.lastError && !s.problem ? ` – ${s.lastError}` : '');
     const pb = $('#cloudProblem'); if (pb) { pb.hidden = !(s.problem && s.lastError); pb.textContent = s.problem ? s.lastError : ''; }
@@ -451,6 +455,52 @@
     finally { clearInterval(watch); unsub(); close(); await Promise.race([dlg, new Promise(r => setTimeout(r, 1500))]); }
   }
   const cloudErr = (title, e) => modal(`<h2>${esc(title)}</h2><p>${esc(e.message || e)}</p><p class="muted small">Check the internet connection and try again.</p>`, [{label: 'Close', value: 'cancel'}]);
+  /* Rev 1.11: the tablet's "Waiting for approval" screen. first = the answer of Cloud.requestJoin(). The server only lets this
+     tablet in after the code an Admin issued (Admin › Connection requests) is typed here. Returns true once approved, false on Cancel.
+     A banned tablet/account gets only the generic message (thrown, code 'banned'). */
+  async function approvalWait(first) {
+    let info = first || {}, msg = '', bad = false;
+    for (;;) {
+      if (info.status === 'approved') return true;
+      const hint = info.bootstrap
+        ? `<p class="infobar">You are the first Admin to connect a tablet, so the code was e-mailed to the company's notification address${info.emailed === false ? '. <b>No e-mail sender is set up yet</b>: ask whoever manages the cloud to approve this tablet (Help › Connection requests).' : '. Check that e-mail and type the code below.'}</p>`
+        : `<p class="infobar">Your administrator has been told. Ask them for the 6-digit code (they get it under Admin › Connection requests › <b>Issue code</b>) and type it below.</p>`;
+      const v = await modal(`<h2>Waiting for approval</h2>
+        <p>This tablet (<b>${esc(TABLET || info.tablet || 'this tablet')}</b>) asked to connect to the company cloud. It gets no company data until an Admin approves it.</p>${hint}
+        <label class="fld"><span>Approval code</span><input name="jcode" class="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" pattern="\\d{3} ?\\d{3}" placeholder="••• •••" required></label>
+        <p class="${bad ? 'pin-error' : 'muted small'}" role="status" id="joinMsg">${esc(msg || (info.codeIssued ? 'A code has been issued for this tablet. Type it above.' : 'Codes work once, for 10 minutes. Five wrong tries cancel a code.'))}</p>`,
+        [{label: 'Cancel', value: 'cancel'}, {label: 'Check again', value: 'check', novalidate: true}, {label: 'Connect', value: 'ok', cls: 'primary'}], {mandatory: true, cls: 'join-wait'});
+      try {
+        if (v === 'cancel') { await Cloud.cancelJoin(); return false; }
+        if (v === 'check') {
+          info = {...info, ...(await Cloud.joinStatus())};
+          bad = info.status === 'denied' || info.status === 'none';
+          msg = info.status === 'denied' ? 'Your request was denied. Talk to your administrator; then tap Cancel and connect again.'
+            : info.status === 'none' || info.status === 'cancelled' ? 'There is no open request for this tablet any more. Tap Cancel and connect again.'
+            : info.codeIssued ? 'A code has been issued for this tablet. Type it above.' : 'Still waiting for the administrator.';
+          continue;
+        }
+        const code = ($('#dlgForm').jcode.value || '').replace(/\s/g, '');
+        info = {...info, ...(await Cloud.verifyJoin(code))}; bad = false; msg = '';
+      } catch (e) {
+        if (e.code === 'banned') throw e;
+        bad = true; msg = e.message;
+      }
+    }
+  }
+  const notAllowed = e => modal(`<h2>Not allowed</h2><p>${esc(e.message)}</p>`, [{label: 'Close', value: 'cancel'}]);
+  // an already-connected tablet that is not approved (yet / any more): ask, then wait for the code
+  async function askApproval() {
+    if (!navigator.onLine) return cloudErr('Offline', 'Connect to the internet first.');
+    if (!await Cloud.session()) return modal('<h2>Sign in again</h2><p>Log out, then sign in again while online, and tap the ☁ button again.</p>', [{label: 'Close', value: 'cancel'}]);
+    try {
+      const st = await Cloud.requestJoin(TABLET);
+      if (st.status === 'approved' || await approvalWait(st)) {
+        await audit('Tablet approved for cloud', TABLET, 'done'); toast('This tablet is approved – syncing now', 3500);
+        await Cloud.sync('approved'); if (location.hash === '#/settings') renderSettings();
+      }
+    } catch (e) { if (e.code === 'banned') return notAllowed(e); return cloudErr('Could not ask for approval', e); }
+  }
   /* New tablet: sign in with an existing cloud account and download users + data. */
   async function cloudJoin() {
     let err = '', prev = {u: '', t: TABLET}, again = null;
@@ -474,10 +524,16 @@
       }
       const localUser = async () => { const lu = await Auth.byUsername(uname); return lu && await Auth.verify(lu, secret) ? lu : null; };
       try {
-        const u = await cloudProgress('Connecting…', async ({say}) => {
+        // Rev 1.11: sign in, then ask the server whether this tablet may connect; wait for the Admin's code when it may not yet
+        const st = await cloudProgress('Connecting…', async ({say}) => {
           say('Signing in…');
           await Cloud.signIn(uname, secret);
           await saveTablet(tablet);
+          say('Checking whether this tablet is approved…');
+          return Cloud.requestJoin(tablet);
+        }, {stallMs: (self.RG_CONFIG.cloud || {}).joinStallMs});
+        if (st.status !== 'approved' && !await approvalWait(st)) throw Object.assign(new Error('Cancelled'), {cancelled: true});
+        const u = await cloudProgress('Connecting…', async ({say}) => {
           await Cloud.connect({email: uname});
           say('Downloading company data…');
           const r = await Cloud.sync('join'); if (r.error) throw new Error(r.error);
@@ -493,6 +549,7 @@
         await Cloud.disconnect().catch(() => {});
         if (e.cancelled) { await rollbackJoin(fresh); err = ''; continue; }
         if (e.credentials) { await rollbackJoin(fresh); err = e.message; continue; }   // wrong username / password: back to the form with the message
+        if (e.code === 'banned') { await notAllowed(e); await rollbackJoin(fresh); err = ''; continue; }   // banned: only the generic sentence
         // a failed step never leaves the screen hanging: say what went wrong and offer Retry (resumes where it stopped) or Back
         const c = await modal(`<h2>Could not connect</h2><p>${esc(e.message || e)}</p><p class="muted small">Check the internet connection, then tap <b>Retry</b>. Retry carries on where it stopped. <b>Back</b> returns to the sign-in form and clears anything that was already downloaded.</p>`,
           [{label: 'Back', value: 'cancel'}, {label: 'Retry', value: 'retry', cls: 'primary'}], {mandatory: true});
@@ -508,7 +565,9 @@
     try {
       for (const st of ['users', 'customers', 'photos', 'docs', 'audit']) for (const r of await DB.all(st)) await DB.sys.del(st, r.id);
       for (const j of await DB.all('jobs')) await DB.sys.deleteJob(j.id);
+      const keep = await DB.get('settings', 'cloud');   // Rev 1.11: keep this tablet's device key (and its approval)
       for (const k of ['syncstate', 'cloud', 'accounts']) await DB.sys.del('settings', k);
+      if (keep && keep.deviceToken) await DB.put('settings', {key: 'cloud', enabled: false, deviceToken: keep.deviceToken, approved: !!keep.approved});
       Auth.setSession(null);
     } catch (e) { console.warn('rollback after failed cloud join', e); }
   }
@@ -533,9 +592,15 @@
       if (first && !code) { err = 'Enter the setup code.'; continue; }
       if (!await Auth.verify(USER, secret)) { err = 'Wrong password or PIN.'; continue; }
       try {
-        const res = await cloudProgress(re ? 'Re-uploading…' : 'Connecting and uploading…', async () => {
-          if (first) await Cloud.bootstrap(code, USER, secret);
+        // Rev 1.11: the first tablet is approved by the setup code; any other tablet asks for approval and waits for the Admin's code
+        const st = await cloudProgress('Signing in…', async () => {
+          if (first) await Cloud.bootstrap(code, USER, secret, TABLET);
           await Cloud.signIn(USER.username, secret);
+          return Cloud.requestJoin(TABLET);
+        }, {cancel: false, stallMs: Infinity});
+        first = false;   // a Retry must not run the one-time setup again
+        if (st.status !== 'approved' && !await approvalWait(st)) { if (!re) await Cloud.disconnect().catch(() => {}); return; }
+        const res = await cloudProgress(re ? 'Re-uploading…' : 'Connecting and uploading…', async () => {
           const mine = await Cloud.me(); if (!mine) throw new Error('This cloud account is not an active member.');
           let imported = [];
           if (mine.role === 'admin') imported = (await Cloud.importUsers((await Auth.all()).filter(u => u.id !== mine.id))).results || [];
@@ -545,7 +610,7 @@
         }, {cancel: false, stallMs: Infinity});
         await audit(re ? 'All data re-uploaded to cloud' : 'Tablet connected to cloud', `${TABLET} – ${first ? 'first tablet (cloud Admin created)' : 'joined'}; users: ${res.imported.map(x => `${x.username} ${x.result}`).join(', ') || 'none'}`, 'done');
         toast(re ? 'Re-upload finished – the cloud has everything from this device' : 'Connected – this tablet now syncs with the cloud', 4500); renderSettings(); return;
-      } catch (e) { if (!re) await Cloud.disconnect().catch(() => {}); err = e.message; }
+      } catch (e) { if (!re) await Cloud.disconnect().catch(() => {}); if (e.code === 'banned') return notAllowed(e); err = e.message; }
     }
   }
   async function cloudCard() {
@@ -560,16 +625,101 @@
       ${tabs.length ? `<div class="tablewrap"><table class="tbl"><thead><tr><th>Tablet</th><th>Last seen</th><th>Last user</th><th>App</th></tr></thead><tbody>${tabs.map(t => `<tr><td>${esc(t.name)}</td><td>${esc(fmtDate(Date.parse(t.last_seen_at)))}</td><td>${esc(t.last_user || '')}</td><td>${esc(t.app_rev || '')}</td></tr>`).join('')}</tbody></table></div>` : ''}
       <p class="muted small">Forms are checked out while open ("In use on …"), so two tablets can't overwrite each other. Finalized forms are locked on every tablet. User accounts are managed here and apply to all tablets (needs internet).</p>
       <p class="store-warn" id="cloudProblem" role="status" ${s.problem && s.lastError ? '' : 'hidden'}>${esc(s.problem ? s.lastError : '')}</p>
-      <div class="fr-actions" style="justify-content:flex-start"><button class="btn primary" id="cloudSyncBtn">Sync now</button><button class="btn ${s.problem === 'reset' || s.problem === 'nomember' ? 'primary' : ''}" id="cloudReuploadBtn">Re-upload all data from this device</button><button class="btn danger-outline" id="cloudOffBtn">Disconnect this tablet</button></div></section>`;
+      ${s.problem === 'approval' ? `<div class="fr-actions" style="justify-content:flex-start"><button class="btn primary" id="cloudApprovalBtn">Ask for approval for this tablet</button></div>` : ''}
+      <div class="fr-actions" style="justify-content:flex-start"><button class="btn ${s.problem === 'approval' ? '' : 'primary'}" id="cloudSyncBtn">Sync now</button><button class="btn ${s.problem === 'reset' || s.problem === 'nomember' ? 'primary' : ''}" id="cloudReuploadBtn">Re-upload all data from this device</button><button class="btn danger-outline" id="cloudOffBtn">Disconnect this tablet</button></div></section>`;
   }
   function wireCloudCard() {
     const c = $('#cloudConnectBtn'); if (c) c.onclick = cloudConnect;
+    const ap = $('#cloudApprovalBtn'); if (ap) ap.onclick = askApproval;
+    wireConnCard();
     const ru = $('#cloudReuploadBtn'); if (ru) ru.onclick = () => cloudConnect({reupload: true});
     const sn = $('#cloudSyncBtn'); if (sn) sn.onclick = async () => { const r = await Cloud.sync('manual'); toast(r.error ? `Sync problem: ${r.error}` : 'Synced', 3500); renderSettings(); };
     const off = $('#cloudOffBtn'); if (off) off.onclick = async () => {
       if (!await requireAdmin('Disconnect this tablet from the cloud', TABLET)) return;
       await Cloud.disconnect(); await audit('Tablet disconnected from cloud', TABLET, 'done'); toast('Disconnected – data stays on this tablet'); renderSettings();
     };
+  }
+  /* ---------- Rev 1.11: Admin › Connection requests, Approved tablets, Banned (all checked again on the server) ---------- */
+  const BAN_KIND = {member: 'Account', username: 'Username', email: 'E-mail', tablet: 'Tablet ID', device: 'Device', ip: 'IP address'};
+  const fmtIso = t => t ? fmtDate(Date.parse(t)) : '';
+  const timeOf = t => new Date(t).toLocaleTimeString([], {hour: 'numeric', minute: '2-digit'});
+  function connCard() {
+    if (!Cloud.configured || !Cloud.enabled()) return '';
+    return `<section class="card" id="connCard"><div class="card-head"><h2>Connection requests</h2><span class="badge warn" id="connCountBadge" hidden></span><button class="btn right" id="connRefresh" type="button">Refresh</button></div>
+      <p class="muted small">A tablet that signs in to the company cloud gets <b>no company data</b> until it is approved here. Tap <b>Issue code</b> and text or e-mail the code to that person; they type it on their tablet. A code works once, only for that request, for 10 minutes. Banned accounts and tablets are refused even with a code.</p>
+      <div id="connBody"><p class="muted">Loading…</p></div></section>`;
+  }
+  function codeState(c) {
+    if (!c) return '';
+    if (c.used) return 'code used';
+    if (c.dead) return 'code cancelled';
+    if (Date.parse(c.expiresAt) < Date.now()) return 'code expired';
+    return `code issued ${timeOf(c.issuedAt)} · valid until ${timeOf(c.expiresAt)}${c.via === 'bootstrap-email' ? ' (e-mailed)' : ''}`;
+  }
+  async function loadConnCard() {
+    const box = $('#connBody'); if (!box) return;
+    let L;
+    try { L = await Cloud.connList(); }
+    catch (e) { box.innerHTML = `<p class="store-warn">${esc(navigator.onLine ? e.message : 'Offline – connect to the internet to see connection requests.')}</p>`; return; }
+    if (!$('#connBody')) return;
+    const pend = L.requests.filter(r => r.status === 'pending'), done = L.requests.filter(r => r.status !== 'pending');
+    const reqRow = r => `<tr class="${r.status === 'pending' ? 'req-pending' : 'off'}"><td>${esc(fmtIso(r.createdAt))}</td><td><b>${esc(r.displayName || r.username)}</b><div class="muted small">${esc(r.username)}${r.role ? ` · ${esc(ROLE_LABEL[r.role] || r.role)}` : ''}</div></td>
+      <td>${esc(r.tablet || '—')}</td><td class="small">${esc(r.ip || '')}</td>
+      <td>${r.status === 'pending' ? `<span class="badge warn">Waiting</span><div class="muted small">${esc(codeState(r.code))}</div>` : `<span class="badge ${r.status === 'approved' ? 'done' : 'off'}">${esc({approved: 'Approved', denied: 'Denied', cancelled: 'Cancelled'}[r.status] || r.status)}</span><div class="muted small">${esc([r.decidedBy, r.note].filter(Boolean).join(' · '))}</div>`}</td>
+      <td>${r.status === 'pending' ? `<div class="uactions"><button class="btn primary" data-conn="issue" data-id="${r.id}">Issue code</button><button class="btn" data-conn="deny" data-id="${r.id}">Deny</button><button class="btn danger-outline" data-conn="ban" data-id="${r.id}">Ban</button></div>` : ''}</td></tr>`;
+    box.innerHTML = `
+      ${pend.length || done.length ? `<div class="tablewrap"><table class="tbl conn"><thead><tr><th>Asked</th><th>Who</th><th>Tablet</th><th>IP</th><th>Status</th><th></th></tr></thead><tbody>${pend.map(reqRow).join('')}${done.slice(0, 15).map(reqRow).join('')}</tbody></table></div>` : '<p class="muted">No connection requests.</p>'}
+      <h3 class="conn-h">Approved tablets</h3>
+      ${L.devices.length ? `<div class="tablewrap"><table class="tbl conn"><thead><tr><th>Tablet</th><th>Asked by</th><th>Approved</th><th>Last seen</th><th></th></tr></thead><tbody>${L.devices.map(d => `<tr class="${d.revoked ? 'off' : ''}"><td><b>${esc(d.tablet || '—')}</b>${d.thisTablet ? ' <span class="muted small">(this tablet)</span>' : ''}</td><td>${esc(d.displayName || d.username || '')}</td>
+          <td>${esc(fmtIso(d.approvedAt))}<div class="muted small">by ${esc(d.approvedBy || '')}</div></td><td>${esc(fmtIso(d.lastSeenAt))}</td>
+          <td>${d.revoked ? `<span class="badge off">Revoked</span><div class="muted small">${esc(d.revokedBy || '')}</div>` : d.thisTablet ? '' : `<div class="uactions"><button class="btn danger-outline" data-conn="revoke" data-id="${d.id}">Revoke</button><button class="btn danger-outline" data-conn="bandev" data-id="${d.id}">Ban</button></div>`}</td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">No approved tablets yet.</p>'}
+      <h3 class="conn-h">Banned <button class="btn right" type="button" data-conn="newban">Ban…</button></h3>
+      ${L.bans.length ? `<div class="tablewrap"><table class="tbl conn"><thead><tr><th>What</th><th>Who / which</th><th>Banned</th><th>Reason</th><th></th></tr></thead><tbody>${L.bans.map(b => `<tr><td>${esc(BAN_KIND[b.kind] || b.kind)}</td><td><b>${esc(b.label || b.value)}</b></td><td>${esc(fmtIso(b.createdAt))}<div class="muted small">by ${esc(b.createdBy || '')}</div></td><td>${esc(b.reason || '')}</td>
+          <td><button class="btn" data-conn="unban" data-id="${b.id}">Unban</button></td></tr>`).join('')}</tbody></table></div>` : '<p class="muted">Nobody is banned.</p>'}
+      <p class="muted small">Banned people see only "Connection not allowed. Contact your administrator." Every code, approval, denial, ban, unban and revoke is written to the audit log.</p>`;
+    $$('[data-conn]', box).forEach(b => b.onclick = () => connAction(b.dataset.conn, b.dataset.id, L));
+    Cloud.refreshConnPending();
+  }
+  function wireConnCard() { const r = $('#connRefresh'); if (r) r.onclick = loadConnCard; loadConnCard(); }
+  async function connAction(act, id, L) {
+    const req = L.requests.find(r => r.id === id), dev = L.devices.find(d => d.id === id), ban = L.bans.find(b => b.id === id);
+    const fail = e => modal(`<h2>Not done</h2><p>${esc(e.message)}</p>`, [{label: 'Close', value: 'cancel'}]);
+    try {
+      if (act === 'issue') {
+        const r = await Cloud.connIssue(id), who = req.displayName || req.username, pretty = r.code.slice(0, 3) + ' ' + r.code.slice(3);
+        await modal(`<h2>Code for ${esc(who)}</h2><p class="code-big" id="issuedCode" aria-label="Code ${esc(r.code.split('').join(' '))}">${esc(pretty)}</p>
+          <p>Text or e-mail this code to <b>${esc(who)}</b>. It works once, only on <b>${esc(req.tablet || 'that tablet')}</b>, until <b>${esc(timeOf(r.expiresAt))}</b> (10 minutes).</p>
+          <p class="store-warn"><b>It is shown only this once.</b> If it gets lost, tap Issue code again (after a minute) – that cancels this one.</p>`,
+          [{label: 'Done', value: 'cancel', cls: 'primary'}], {onOpen: f => {
+            const b = document.createElement('button'); b.type = 'button'; b.className = 'btn'; b.id = 'copyCodeBtn'; b.textContent = 'Copy code';
+            b.onclick = async () => { try { await navigator.clipboard.writeText(r.code); b.textContent = 'Copied ✓'; } catch (e) { b.textContent = 'Select the code and copy it'; } };
+            $('.dlg-actions', f).prepend(b);
+          }});
+      } else if (act === 'deny') {
+        if (!await confirmBox('Deny this request?', `<b>${esc(req.displayName || req.username)}</b> on <b>${esc(req.tablet || 'unnamed tablet')}</b> will not be connected. They can ask again later.`, 'Deny', true)) return;
+        await Cloud.connDeny(id); toast('Request denied');
+      } else if (act === 'ban' || act === 'bandev' || act === 'newban') {
+        const target = act === 'ban' ? `the account <b>${esc(req.username)}</b> and this tablet (<b>${esc(req.tablet || 'unnamed')}</b>)` : act === 'bandev' ? `the tablet <b>${esc(dev.tablet || 'unnamed')}</b> (its approval is removed)` : '';
+        const v = await modal(`<h2>Ban</h2>${target ? `<p>Ban ${target}?</p>` : `<div class="grid2"><label class="fld"><span>What</span><select name="bkind"><option value="username">Username / account</option><option value="tablet">Tablet ID</option><option value="email">E-mail</option><option value="ip">IP address (weak – IPs change and are shared)</option></select></label>
+            <label class="fld"><span>Value</span><input name="bval" required autocomplete="off" autocapitalize="none" spellcheck="false"></label></div>`}
+          <label class="fld"><span>Reason (optional, only Admins see it)</span><input name="breason" autocomplete="off"></label>
+          <p class="muted small">Refused by the server even with a valid code; waiting requests from it are denied. They see only "Connection not allowed. Contact your administrator." You can Unban at any time.</p>`,
+          [{label: 'Cancel', value: 'cancel'}, {label: 'Ban', value: 'ok', cls: 'danger'}]);
+        if (v !== 'ok') return;
+        const f = $('#dlgForm'), reason = f.breason.value.trim();
+        if (act === 'ban') await Cloud.connBan({requestId: id, reason});
+        else if (act === 'bandev') await Cloud.connBan({kind: 'device', value: id, reason});
+        else await Cloud.connBan({kind: f.bkind.value, value: f.bval.value.trim(), reason});
+        toast('Banned');
+      } else if (act === 'unban') {
+        if (!await confirmBox('Unban?', `${esc(BAN_KIND[ban.kind] || ban.kind)} <b>${esc(ban.label || ban.value)}</b> may ask to connect again (a new request still needs a code).`, 'Unban')) return;
+        await Cloud.connUnban(id); toast('Unbanned');
+      } else if (act === 'revoke') {
+        if (!await confirmBox('Revoke this tablet?', `<b>${esc(dev.tablet || 'unnamed tablet')}</b> stops getting company data at once. Its own data stays on it. To use the cloud again it must ask for approval and get a new code.`, 'Revoke', true)) return;
+        await Cloud.connRevoke(id); toast('Tablet revoked');
+      }
+    } catch (e) { await fail(e); }
+    loadConnCard();
   }
   /* remote changes arrive while the app is open: patch the open job, refresh the screen (never while typing) */
   let rerenderT = null;
@@ -690,6 +840,7 @@
         <div class="fr-actions" style="justify-content:flex-start"><button class="btn primary" id="changePinBtn">Change my password / PIN</button></div>
       </section>
       ${await cloudCard()}
+      ${connCard()}
       <section class="card" id="usersCard">
         <div class="card-head"><h2>Users</h2><span class="muted small">${users.length} account${users.length === 1 ? '' : 's'} ${Cloud.enabled() ? 'for all tablets (cloud)' : 'on this device'} · no self sign-up</span><button class="btn primary right" id="newUserBtn">+ New user</button></div>
         <div class="tablewrap"><table class="tbl users"><thead><tr><th>Name</th><th>Username</th><th>QC role</th><th>Card file</th><th>Change Gear</th><th>Status</th><th>Last sign-in</th><th></th></tr></thead><tbody>
@@ -2040,7 +2191,11 @@
     window.RG.health = h; storageStatus(false);
     await Cloud.init({tablet: () => TABLET, user: () => USER, audit: (a, i, r) => audit(a, i, r), onRemote});
     Cloud.onStatus(renderCloudChip);
-    $('#cloudChip').onclick = async () => { if (isAdmin()) { location.hash = '#/settings'; return; } const r = await Cloud.sync('manual'); toast(r.error ? `Sync problem: ${r.error}` : 'Synced', 3500); };
+    $('#cloudChip').onclick = async () => {
+      const cs = Cloud.status();
+      if (cs.problem === 'approval') return askApproval();   // Rev 1.11: anyone can ask for this tablet to be approved
+      if (cs.problem === 'banned') return notAllowed(new Error(cs.lastError));
+      if (isAdmin()) { location.hash = '#/settings'; if (cs.connPending) setTimeout(() => { const c = $('#connCard'); if (c) c.scrollIntoView({behavior: 'smooth'}); }, 400); return; } const r = await Cloud.sync('manual'); toast(r.error ? `Sync problem: ${r.error}` : 'Synced', 3500); };
     if (!h.users && !h.hadAccounts) await firstRunSetup();   // new device, or data from the first version (before accounts/admin PIN existed)
     else if (!h.users) {   // data but no accounts (should not happen): never re-run setup; offer restore of accounts from a backup
       const u = await showLogin('This device has job data but no user accounts, so setup will not run again. Restore a backup that includes the user accounts, then sign in.', '', true); await afterLogin(u, null);

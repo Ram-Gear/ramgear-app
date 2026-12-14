@@ -20,7 +20,17 @@ const Cloud = (() => {
      and left the sync marked as running so later syncs just waited on it. A timeout now fails the request with a clear message. */
   const REQ_MS = C.requestTimeoutMs || 60000, FILE_MS = C.fileTimeoutMs || 120000;   // js/config.js may override (tests use short limits)
   const inflight = new Set();   // requests in progress, so cancelSync() can stop them at once
+  /* Rev 1.11: every request to the company cloud carries this tablet's device key (header x-rg-device). The database only
+     serves data to a tablet whose key an Admin approved (Admin › Connection requests); see supabase/migrations/005. */
+  const devToken = () => (cfg && cfg.deviceToken) || '';
+  function withDevice(input, init) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '', tok = devToken();
+    if (!tok || !C.url || url.indexOf(C.url) !== 0) return init;
+    const h = new Headers(init.headers || (typeof input !== 'string' && input && input.headers) || undefined); h.set('x-rg-device', tok);
+    return {...init, headers: h};
+  }
   function timedFetch(input, init = {}) {
+    init = withDevice(input, init);
     const url = typeof input === 'string' ? input : (input && input.url) || '', ms = /\/storage\/v1\//.test(url) ? FILE_MS : REQ_MS;
     const ac = new AbortController(); let timedOut = false; inflight.add(ac);
     if (init.signal) { if (init.signal.aborted) ac.abort(); else init.signal.addEventListener('abort', () => ac.abort(), {once: true}); }
@@ -51,7 +61,16 @@ const Cloud = (() => {
   const enabled = () => !!(configured && cfg && cfg.enabled);
   const deviceId = () => cfg && cfg.deviceId;
   function emit() { const s = status(); listeners.forEach(f => { try { f(s); } catch (e) { /* ignore */ } }); }
-  function status() { return {configured, enabled: enabled(), online, running: !!running, lastSyncAt, lastError, problem, pending, email: cfg && cfg.email, connectedAt: cfg && cfg.connectedAt}; }
+  function status() { return {configured, enabled: enabled(), online, running: !!running, lastSyncAt, lastError, problem, pending, email: cfg && cfg.email, connectedAt: cfg && cfg.connectedAt, approved: !!(cfg && cfg.approved), connPending}; }
+  let connPending = 0, connCheckedAt = 0;
+  // a random 256-bit key made on this tablet, kept in its settings; only its SHA-256 is ever stored in the cloud
+  async function ensureToken() {
+    if (!cfg) await loadCfg();
+    if (cfg.deviceToken) return cfg.deviceToken;
+    const b = crypto.getRandomValues(new Uint8Array(32));
+    const tok = btoa(String.fromCharCode(...b)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+    await saveCfg({deviceToken: tok, approved: false}); return tok;
+  }
 
   async function session() { if (!configured) return null; try { const {data} = await client().auth.getSession(); return data.session; } catch (e) { return null; } }
   async function fn(action, body = {}) {
@@ -59,7 +78,7 @@ const Cloud = (() => {
     const r = await timedFetch(`${C.url}/functions/v1/${FN}`, {method: 'POST', headers: {'Content-Type': 'application/json', apikey: C.publishableKey,
       Authorization: `Bearer ${s ? s.access_token : C.publishableKey}`}, body: JSON.stringify({action, ...body})});
     const j = await r.json().catch(() => ({ok: false, error: `HTTP ${r.status}`}));
-    if (!r.ok || !j.ok) throw new Error(j.error || `HTTP ${r.status}`);
+    if (!r.ok || !j.ok) throw Object.assign(new Error(j.error || `HTTP ${r.status}`), {code: j.code, left: j.left});
     return j;
   }
   /* sign in to the cloud with the same username + password/PIN as on the tablet. Users imported from a tablet get their
@@ -269,7 +288,18 @@ const Cloud = (() => {
   const MSG = {
     reset: 'The company cloud is empty (it was reset or its data was removed). Everything on this device is safe and nothing was deleted here. An Admin taps Admin › Cloud sync › Re-upload all data from this device.',
     nomember: 'Your cloud account no longer exists in the company cloud. Everything on this device is safe. An Admin taps Admin › Cloud sync › Re-upload all data from this device (or re-adds your account).',
-    disabled: 'Your cloud account is disabled. Everything on this device is safe. Ask an Admin.'};
+    disabled: 'Your cloud account is disabled. Everything on this device is safe. Ask an Admin.',
+    approval: 'This tablet is not approved for the company cloud yet. Tap the ☁ button (or Admin › Cloud sync) to ask for approval. Everything on this device is safe.',
+    banned: 'Connection not allowed. Contact your administrator.'};
+  /* Rev 1.11: is this tablet approved? Throws with problem 'approval' / 'banned' when not; remembers a yes in the settings. */
+  async function checkApproval() {
+    await ensureToken();
+    let st;
+    try { st = await fn('conn_status'); }
+    catch (e) { if (e.code === 'banned') { problem = 'banned'; await saveCfg({approved: false}); throw new Error(MSG.banned); } throw e; }
+    if (st.status === 'approved') { if (!cfg.approved) await saveCfg({approved: true}); return true; }
+    await saveCfg({approved: false}); problem = 'approval'; throw new Error(MSG.approval);
+  }
   async function diagnose(signedIn) {
     if (signedIn) {
       let mine = null, err = null;
@@ -277,6 +307,7 @@ const Cloud = (() => {
       if (err) throw err;
       if (mine && !mine.disabled) { myRole = mine.role || ''; return; }
       if (mine && mine.disabled) { problem = 'disabled'; throw new Error(MSG.disabled); }
+      await checkApproval();   // Rev 1.11: no rows because this tablet is not (or no longer) approved? Then say so.
     }
     let boot = true; try { boot = await bootstrapped(); } catch (e) { if (!signedIn) return; throw e; }
     if (!boot) { problem = 'reset'; throw new Error(MSG.reset); }
@@ -296,10 +327,12 @@ const Cloud = (() => {
           if (!navigator.onLine) { online = false; throw new Error('offline'); }
           problem = '';
           if (!await session()) { await diagnose(false); throw new Error('Not signed in to the cloud. Log out and sign in again while online. Your data on this device is safe.'); }
+          if (!cfg.approved) await checkApproval();   // Rev 1.11: an unapproved tablet gets no data, so don't even try
           await diagnose(true);   // stops here (no push, no pull) if the cloud lost this account or was reset
           const st = await getState();
           const conflicts = await push(st), changed = await pull(st);
           online = true; lastError = ''; lastSyncAt = Date.now(); await saveCfg({lastSyncAt});
+          if (myRole === 'admin' && Date.now() - connCheckedAt > 60000) { connCheckedAt = Date.now(); try { connPending = (await fn('conn_summary')).pending || 0; } catch (e) { /* not critical */ } }
           result = {conflicts, changed};
         } catch (e) {
           online = navigator.onLine && !/Failed to fetch|NetworkError|Load failed|offline/i.test(e.message); if (!online) problem = '';
@@ -348,6 +381,7 @@ const Cloud = (() => {
   // forget which records were already synced, so the next sync uploads everything on this device again (nothing is deleted anywhere)
   async function resetState() { await saveState({key: 'syncstate', h: {}, cur: {}}); problem = ''; lastError = ''; emit(); }
   async function connect({email, reupload = false}) {
+    await ensureToken();
     const id = (cfg && cfg.deviceId) || (crypto.randomUUID ? crypto.randomUUID() : DB.uid() + DB.uid());
     if (reupload) await resetState();
     await saveCfg({enabled: true, deviceId: id, connectedAt: Date.now(), email});
@@ -355,7 +389,23 @@ const Cloud = (() => {
   }
   async function disconnect() { await signOut(); await saveCfg({enabled: false}); clearInterval(timer); }
   const bootstrapped = async () => (await fn('status')).bootstrapped;
-  const bootstrap = (setupCode, u, password) => fn('bootstrap', {setupCode, user: remoteUser(u), password});
+  const bootstrap = async (setupCode, u, password, tablet) => { await ensureToken(); return fn('bootstrap', {setupCode, user: remoteUser(u), password, tablet}); };
+  /* ---------- Rev 1.11: connection approval (server-enforced; see supabase/migrations/005_connection_approval.sql) ---------- */
+  // ask to connect this tablet: {status: 'approved'} or {status: 'pending', bootstrap, emailed, codeIssued}. Banned / rate limits throw.
+  async function requestJoin(tablet) {
+    await ensureToken();
+    const r = await fn('conn_request', {tablet});
+    await saveCfg({approved: r.status === 'approved'});
+    if (r.status === 'approved') { problem = ''; lastError = ''; emit(); }
+    return r;
+  }
+  async function joinStatus() { await ensureToken(); const r = await fn('conn_status'); if (r.status === 'approved') { await saveCfg({approved: true}); problem = ''; lastError = ''; emit(); } return r; }
+  async function verifyJoin(code) { await ensureToken(); const r = await fn('conn_verify', {code}); if (r.status === 'approved') { await saveCfg({approved: true}); problem = ''; lastError = ''; emit(); } return r; }
+  const cancelJoin = () => fn('conn_cancel').catch(() => {});
+  const conn = (action, body) => fn(action, body);
+  const connList = () => conn('conn_list'), connIssue = requestId => conn('conn_issue', {requestId}), connDeny = requestId => conn('conn_deny', {requestId});
+  const connBan = o => conn('conn_ban', o), connUnban = banId => conn('conn_unban', {banId}), connRevoke = deviceId => conn('conn_revoke', {deviceId});
+  async function refreshConnPending() { try { connPending = (await fn('conn_summary')).pending || 0; connCheckedAt = Date.now(); emit(); } catch (e) { /* offline / not admin */ } return connPending; }
   const importUsers = users => fn('import_users', {users: users.map(remoteUser)});
   const upsertUser = (u, password) => fn('upsert_user', {user: remoteUser(u), password: password || undefined});
   const setOwnPassword = (u, password) => fn('set_own_password', {password, secret: remoteUser(u).secret});
@@ -397,5 +447,5 @@ const Cloud = (() => {
   async function init(h) { hooks = {...hooks, ...h}; await loadCfg(); if (enabled()) start(); countPending(); return cfg; }
   return {configured, init, status, onProgress, cancelSync, onStatus: f => { listeners.add(f); f(status()); }, sync, soon, signIn, signOut, session, me, connect, disconnect,
     bootstrapped, bootstrap, importUsers, upsertUser, setOwnPassword, checkout, release, releaseAll, lockOf: (j, k) => LOCKS[`${j}:${k}`] || null,
-    isHeld: (j, k) => held.has(`${j}:${k}`), deviceId, tablets: () => TABLETS, enabled, countPending, resetState, emailFor, hash, card, searchCards, linkCard, readOnly, _state: getState};
+    isHeld: (j, k) => held.has(`${j}:${k}`), deviceId, ensureToken, requestJoin, joinStatus, verifyJoin, cancelJoin, connList, connIssue, connDeny, connBan, connUnban, connRevoke, refreshConnPending, tablets: () => TABLETS, enabled, countPending, resetState, emailFor, hash, card, searchCards, linkCard, readOnly, _state: getState};
 })();

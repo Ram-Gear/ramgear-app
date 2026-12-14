@@ -1,13 +1,21 @@
-// rg-admin: user administration for Industrial Gearbox Data (Rev 1.2).
+// rg-admin: user administration for Industrial Gearbox Data (Rev 1.2; Rev 1.11: tablet connection approval).
 // The service-role key exists only here (Supabase injects it into Edge Functions); the app never has it.
 // Deploy with JWT verification OFF (the function checks the caller itself); set the secret RG_SETUP_CODE for the one-time bootstrap.
+// Rev 1.11 – connection approval (migration 005). Every tablet sends its own random device token in the header x-rg-device; the
+// database only serves data to a tablet whose token (sha256) is in approved_devices. This function runs the approval flow by calling
+// the rg_* SQL functions (service role); the SQL does all checks, codes, rate limits and audit rows.
+// Optional secrets for the owner's e-mail notice (Resend): RESEND_API_KEY, NOTIFY_EMAIL, NOTIFY_FROM. Unset = no e-mail, never an error.
+// No address is written in this file.
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const URL_ = Deno.env.get("SUPABASE_URL")!;
 const SERVICE = Deno.env.get("SUPABASE_SERVICE_ROLE_KEY")!;
 const SETUP_CODE = Deno.env.get("RG_SETUP_CODE") || "";
+const RESEND_KEY = Deno.env.get("RESEND_API_KEY") || "", NOTIFY_EMAIL = Deno.env.get("NOTIFY_EMAIL") || "", NOTIFY_FROM = Deno.env.get("NOTIFY_FROM") || "";
+const RESEND_URL = Deno.env.get("RESEND_API_URL") || "https://api.resend.com/emails";   // overridable for local tests only
+const APP_URL = Deno.env.get("RG_APP_URL") || "https://ram-gear.github.io/ramgear-app/";
 const admin = createClient(URL_, SERVICE, { auth: { persistSession: false, autoRefreshToken: false } });
-const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info", "Access-Control-Allow-Methods": "POST, OPTIONS" };
+const cors = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "authorization, apikey, content-type, x-client-info, x-rg-device", "Access-Control-Allow-Methods": "POST, OPTIONS" };
 const out = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { ...cors, "Content-Type": "application/json" } });
 class Fail extends Error { constructor(msg: string, public status = 400) { super(msg); } }
 
@@ -53,6 +61,109 @@ async function callerMember(req: Request) {
   if (!m || m.disabled) throw new Fail("not an active member", 403);
   return m;
 }
+/* ---------- Rev 1.11: connection approval ---------- */
+// sha256 (hex) of the tablet's device token header, or null. Same hash as public.rg_device_hash() in the database.
+async function deviceHash(req: Request) {
+  const t = req.headers.get("x-rg-device") || "";
+  if (t.length < 20 || t.length > 200) return null;
+  const d = new Uint8Array(await crypto.subtle.digest("SHA-256", new TextEncoder().encode(t)));
+  return Array.from(d).map((b) => b.toString(16).padStart(2, "0")).join("");
+}
+const clientIp = (req: Request) => (req.headers.get("x-forwarded-for") || "").split(",")[0].trim() || req.headers.get("cf-connecting-ip") || req.headers.get("x-real-ip") || null;
+async function callerUser(req: Request) {
+  const token = (req.headers.get("Authorization") || "").replace(/^Bearer\s+/i, "");
+  if (!token) throw new Fail("sign in first", 401);
+  const { data, error } = await admin.auth.getUser(token);
+  if (error || !data?.user) throw new Fail("session expired – sign in again", 401);
+  return data.user;
+}
+async function rpc(name: string, args: Record<string, unknown>) {
+  const { data, error } = await admin.rpc(name, args);
+  if (error) throw new Fail(error.message, 500);
+  return data as any;
+}
+// what the requester sees for each refusal (a banned subject only ever gets the generic sentence)
+const CONN_MSG: Record<string, string> = {
+  banned: "Connection not allowed. Contact your administrator.",
+  rate_limited: "Too many tries. Wait a minute and try again.",
+  wrong: "That code is not right. Check it and try again.",
+  expired: "That code has expired (codes work for 10 minutes). Ask your administrator for a new one.",
+  used: "That code was already used. Ask your administrator for a new one.",
+  dead: "Too many wrong tries – that code no longer works. Ask your administrator for a new one.",
+  no_code: "No code has been issued for this tablet yet. Ask your administrator to tap Issue code.",
+  no_request: "There is no open request for this tablet. Tap Cancel and connect again.",
+  not_member: "This account is not an active member of the company cloud.",
+  no_device: "This tablet has no device key. Update the app and try again.",
+  not_admin: "Admin only, on an approved tablet.",
+  not_pending: "That request is no longer waiting.",
+  self: "You can't ban or revoke the tablet or account you are using right now.",
+  bad_ban: "Choose what to ban and enter a value.",
+  no_ban: "That ban was already lifted.",
+};
+function connOut(r: any) {
+  if (r && r.ok === false) return out({ ok: false, code: r.error, error: CONN_MSG[r.error] || r.error, left: r.left }, r.error === "banned" ? 403 : 200);
+  const { bootstrapCode: _hidden, ...rest } = r || {};   // a first-Admin code is e-mailed only, never returned to the tablet
+  return out({ ...rest, ok: true });
+}
+const chicago = (iso: string) => new Date(iso).toLocaleString("en-US", { timeZone: "America/Chicago", dateStyle: "medium", timeStyle: "short" }) + " (Central)";
+const escH = (s: unknown) => String(s ?? "").replace(/[&<>"]/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" }[c]!));
+// e-mail to the owner through Resend. Skipped (logged) when the secrets are not set; any failure is logged and ignored.
+async function notifyOwner(subject: string, lines: string[]) {
+  if (!RESEND_KEY || !NOTIFY_EMAIL || !NOTIFY_FROM) { console.log("rg-admin: e-mail notice skipped (RESEND_API_KEY / NOTIFY_EMAIL / NOTIFY_FROM not set):", subject); return false; }
+  try {
+    const ac = new AbortController(), t = setTimeout(() => ac.abort(), 8000);
+    const r = await fetch(RESEND_URL, { method: "POST", signal: ac.signal, headers: { Authorization: `Bearer ${RESEND_KEY}`, "Content-Type": "application/json" },
+      body: JSON.stringify({ from: NOTIFY_FROM, to: NOTIFY_EMAIL.split(",").map((s) => s.trim()).filter(Boolean), subject,
+        text: lines.join("\n"), html: `<div style="font-family:Arial,sans-serif;font-size:15px;color:#1D2B33">${lines.map((l) => `<p style="margin:0 0 8px">${escH(l)}</p>`).join("")}</div>` }) });
+    clearTimeout(t);
+    if (!r.ok) { console.log("rg-admin: e-mail notice failed", r.status, (await r.text()).slice(0, 300)); return false; }
+    return true;
+  } catch (e) { console.log("rg-admin: e-mail notice failed", e instanceof Error ? e.message : String(e)); return false; }
+}
+async function connAction(action: string, body: any, req: Request) {
+  const user = await callerUser(req), hash = await deviceHash(req), email = user.email || null;
+  const base = { p_uid: user.id, p_hash: hash };
+  if (action === "conn_request") {
+    const r = await rpc("rg_conn_request", { ...base, p_tablet: String(body.tablet || "").slice(0, 80), p_ip: clientIp(req), p_ua: req.headers.get("user-agent") || "", p_email: email });
+    if (r?.ok && r.created) {
+      const who = `${r.displayName} (username "${r.username}", ${r.role})`, when = chicago(r.at), tab = r.tablet || "unnamed tablet";
+      if (r.bootstrap && r.bootstrapCode) {
+        // first Admin tablet: no approved Admin tablet exists yet, so the code goes to the owner's e-mail (never to the tablet)
+        r.emailed = await notifyOwner(`QC Forms: code for the first Admin tablet – ${tab}`, [
+          `${who} asked to connect the tablet "${tab}" to the company cloud on ${when}${r.ip ? ` from IP ${r.ip}` : ""}.`,
+          "No approved Admin tablet exists yet, so the approval code is sent here instead of being issued in the app.",
+          `Code: ${r.bootstrapCode}  (works once, for 10 minutes, only on that tablet)`,
+          "If you did not ask for this, do nothing: the code expires and the tablet stays blocked. You can ban it once you are connected."]);
+      } else {
+        r.emailed = await notifyOwner(`QC Forms: connection request from ${r.displayName} – ${tab}`, [
+          `${who} asked to connect the tablet "${tab}" to the company cloud on ${when}${r.ip ? ` from IP ${r.ip}` : ""}.`,
+          "The tablet gets no company data until you approve it.",
+          `To approve: open the QC Forms app on your approved tablet › Admin › Connection requests › Issue code, then text or e-mail that code to ${r.displayName}. You can also Deny or Ban it there.`,
+          APP_URL]);
+      }
+    }
+    return connOut(r);
+  }
+  if (action === "conn_status") return connOut(await rpc("rg_conn_status", { ...base, p_email: email }));
+  if (action === "conn_verify") return connOut(await rpc("rg_conn_verify", { ...base, p_code: String(body.code || "").slice(0, 20), p_email: email }));
+  if (action === "conn_cancel") return connOut(await rpc("rg_conn_cancel", base));
+  const ab = { ...base, p_email: email };
+  if (action === "conn_list") return connOut(await rpc("rg_admin_list", ab));
+  if (action === "conn_summary") return connOut(await rpc("rg_admin_summary", ab));
+  if (action === "conn_issue") return connOut(await rpc("rg_admin_issue", { ...ab, p_request: body.requestId }));
+  if (action === "conn_deny") return connOut(await rpc("rg_admin_deny", { ...ab, p_request: body.requestId }));
+  if (action === "conn_ban") return connOut(await rpc("rg_admin_ban", { ...ab, p_kind: body.kind || null, p_value: body.value ?? null, p_reason: body.reason || null, p_request: body.requestId || null }));
+  if (action === "conn_unban") return connOut(await rpc("rg_admin_unban", { ...ab, p_ban: body.banId }));
+  if (action === "conn_revoke") return connOut(await rpc("rg_admin_revoke", { ...ab, p_device: body.deviceId }));
+  throw new Fail("unknown action");
+}
+// every other signed-in action needs an approved tablet too (otherwise a username + PIN alone could manage users)
+async function requireApprovedDevice(req: Request, me: any) {
+  const hash = await deviceHash(req);
+  const ok = await rpc("rg_device_ok_for", { p_uid: me.auth_user_id, p_hash: hash, p_email: null });
+  if (ok !== true) throw new Fail("This tablet is not approved for the company cloud yet. Connect it again and enter the code from your administrator.", 403);
+}
+
 async function setAuthAccount(member: any, password?: string) {
   // create or update the Supabase Auth account that belongs to a member
   const attrs: any = { app_metadata: { rg_member: member.id, role: member.role, card_role: member.card_role ?? "editor", changegear_role: member.changegear_role ?? "viewer" }, ban_duration: member.disabled ? "876000h" : "none" };
@@ -93,6 +204,8 @@ Deno.serve(async (req) => {
       if (!validSecret(body.password)) throw new Fail("invalid password/PIN");
       const secret = cleanSecret(body.user.secret); if (!secret || !(await verifySecret(secret, body.password))) throw new Fail("password does not match the account");
       const m = await upsertMember({ card_role: "admin", changegear_role: "admin", ...u, disabled: false, secret, created_by: "cloud bootstrap" }, body.password);
+      const h = await deviceHash(req);   // Rev 1.11: the setup code proves this is the owner's first tablet, so it is approved right away
+      if (h) await rpc("rg_bootstrap_device", { p_member: m.id, p_hash: h, p_tablet: String(body.tablet || "").slice(0, 80) });
       return out({ ok: true, member: pub(m) });
     }
 
@@ -106,7 +219,10 @@ Deno.serve(async (req) => {
       return out({ ok: true, activated: true });
     }
 
+    if (typeof action === "string" && action.startsWith("conn_")) return await connAction(action, body, req);
+
     const me = await callerMember(req);
+    await requireApprovedDevice(req, me);
     if (action === "set_own_password") {
       if (!validSecret(body.password)) throw new Fail("invalid password/PIN");
       const secret = cleanSecret(body.secret); if (!secret || !(await verifySecret(secret, body.password))) throw new Fail("hash does not match");

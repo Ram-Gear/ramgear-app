@@ -134,10 +134,20 @@ footer{color:var(--steel);font-size:14px;text-align:center;margin-top:20px}
     <li>Type your username.</li>
     <li>Type your password or PIN.</li>
     <li>Type a Tablet ID for this device, for example <code>Shop Tablet 3</code> or <code>Office PC</code>.</li>
-    <li>Tap <b>Connect</b> and wait while the company data downloads.</li>
+    <li>Tap <b>Connect</b>. A new tablet shows <b>Waiting for approval</b>: ask your administrator for the 6-digit code and type it in, then wait while the company data downloads (see <a href="#connreq">Connection requests &amp; bans</a>).</li>
     <li>Check that the cloud status in the top bar shows <b>☁ Synced</b> and a time.</li>
   </ol>
   <div class="note">Other people can sign in on this device with their own username and PIN. Accounts are the same on every tablet.</div>
+  <h3 id="connreq">Connection requests &amp; bans (Rev 1.11)</h3>
+  <p>A tablet that signs in to the company cloud gets <b>no company data</b> until an Admin approves it. This is checked by the cloud itself, so a username and PIN alone are not enough.</p>
+  <ol class="steps">
+    <li>On the new tablet, sign in. It shows <b>Waiting for approval</b> with a box for a code, <b>Check again</b> and <b>Cancel</b>.</li>
+    <li>The Admin sees the request under <b>Admin › Connection requests</b> (the ☁ button shows how many are waiting) and gets an e-mail if one is set up. The e-mail never contains a code.</li>
+    <li>The Admin taps <b>Issue code</b>. The code is shown <b>once</b> (with <b>Copy</b>); text or e-mail it to that person. It works once, only for that request, for 10 minutes. Five wrong tries cancel it.</li>
+    <li>The person types the code and taps <b>Connect</b>. Each tablet is approved once; after that anyone with an account can sign in on it.</li>
+  </ol>
+  <p><b>Deny</b> refuses a request. <b>Ban</b> blocks an account, username, e-mail, Tablet ID or device (IP is optional and weak). A banned person is refused even with a valid code and sees only "Connection not allowed. Contact your administrator." Use <b>Unban</b> in the <b>Banned</b> list, and <b>Revoke</b> in <b>Approved tablets</b> to cut a tablet off. Every code, approval, denial, ban, unban and revoke is in the audit log.</p>
+  <div class="note">After the Rev 1.11 update every tablet must be approved once (the ☁ button shows <b>Needs approval</b>; tap it). The first Admin tablet gets its code by e-mail to the company notification address, because no approved Admin tablet exists yet to issue one.</div>
 </section>
 
 <section class="card" id="firefox">
