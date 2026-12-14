@@ -2,6 +2,14 @@
 
 The revision number lives in `js/version.js` (see README › *Revision number*).
 
+## Rev 1.12 – 2026-12-14 (build 2026-12-14.3) – approve tablets with Google Authenticator
+
+- **New:** an Admin can link Google Authenticator (any RFC 6238 app) under **Admin › Connection requests › Authenticator app** › **Set up Authenticator**: a QR code (`otpauth://totp/Ram-Gear%20QC:<username>?…&issuer=Ram-Gear%20QC`), a **Can't scan? Show setup key** toggle, and a **Verify** box – the setup counts only after one correct code. **Set up on a new phone**, **Turn off (reset)**, and **Reset (lost phone)** for other Admins. Admin password/PIN is asked again before setup and reset.
+- **Tablet side:** a tablet that is **Waiting for approval** can type the code the Admin's phone shows right now; the cloud approves it at once. **Issue code**, the e-mailed first-Admin code and the SQL recovery work as before.
+- **Server-enforced** (migration `006_totp_approval.sql`, undo `_down`; rg-admin `conn_totp_*` actions): this is the `totp` method 005 reserved in `join_codes.method` / `rg_check_code`. HMAC-SHA-1, 6 digits, 30 s, ±1 step; each code (time step) works once per Admin (replay refused, also when two tablets try it at the same moment); the existing 10-a-minute / 60-a-day limits per tablet and account, plus 60 Authenticator tries a minute company-wide and 5 setup tries a minute. The secret is kept only in `approval_totp` (no table rights for any role, read only by SECURITY DEFINER functions) and is shown once, during setup. Setup, reset, approvals and refused re-used codes go to the audit log, never the secret. Disabling or demoting an Admin retires their Authenticator.
+- QR codes are drawn offline by the vendored `vendor/qrcode-generator.js` (MIT); no CDN.
+- Tested on a local copy only (Postgres 17 + PostgREST + rg-admin in Deno with local sign-in/storage/e-mail stand-ins), using only test secrets: 65 new Authenticator server checks, the existing 104 + 15 server tests and 36 browser checks, plus a browser run of setup and approval. Nothing was run against the live project.
+
 ## Rev 1.11 – 2026-12-14 (build 2026-12-14.2) – tablets must be approved before they get company data
 
 - **New:** connecting a tablet to the company cloud (first-run **Connect to company cloud**, or Admin › Cloud sync › **Connect this tablet**) now needs an Admin's approval. The tablet shows **Waiting for approval** (code box, Check again, Cancel). Admins see **Admin › Connection requests** (badge on the ☁ button), tap **Issue code** (6 digits, shown once with Copy, single use, 10 minutes, 5 wrong tries cancel it) and pass it on themselves. The owner gets an e-mail notice (who, which tablet, when, IP; never a code) when the Resend secrets are set.

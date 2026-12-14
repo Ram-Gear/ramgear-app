@@ -465,9 +465,10 @@
       const hint = info.bootstrap
         ? `<p class="infobar">You are the first Admin to connect a tablet, so the code was e-mailed to the company's notification address${info.emailed === false ? '. <b>No e-mail sender is set up yet</b>: ask whoever manages the cloud to approve this tablet (Help › Connection requests).' : '. Check that e-mail and type the code below.'}</p>`
         : `<p class="infobar">Your administrator has been told. Ask them for the 6-digit code (they get it under Admin › Connection requests › <b>Issue code</b>) and type it below.</p>`;
+      const totpHint = info.totp && !info.bootstrap ? `<p class="infobar totp-hint" id="totpHint">🔑 <b>Faster:</b> an Admin with the Authenticator app can read you the <b>Ram-Gear QC</b> code their phone shows right now. Type it below – it changes every 30 seconds.</p>` : '';
       const v = await modal(`<h2>Waiting for approval</h2>
-        <p>This tablet (<b>${esc(TABLET || info.tablet || 'this tablet')}</b>) asked to connect to the company cloud. It gets no company data until an Admin approves it.</p>${hint}
-        <label class="fld"><span>Approval code</span><input name="jcode" class="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" pattern="\\d{3} ?\\d{3}" placeholder="••• •••" required></label>
+        <p>This tablet (<b>${esc(TABLET || info.tablet || 'this tablet')}</b>) asked to connect to the company cloud. It gets no company data until an Admin approves it.</p>${hint}${totpHint}
+        <label class="fld"><span>${info.totp && !info.bootstrap ? 'Approval code or Authenticator code' : 'Approval code'}</span><input name="jcode" class="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" pattern="\\d{3} ?\\d{3}" placeholder="••• •••" required></label>
         <p class="${bad ? 'pin-error' : 'muted small'}" role="status" id="joinMsg">${esc(msg || (info.codeIssued ? 'A code has been issued for this tablet. Type it above.' : 'Codes work once, for 10 minutes. Five wrong tries cancel a code.'))}</p>`,
         [{label: 'Cancel', value: 'cancel'}, {label: 'Check again', value: 'check', novalidate: true}, {label: 'Connect', value: 'ok', cls: 'primary'}], {mandatory: true, cls: 'join-wait'});
       try {
@@ -647,7 +648,8 @@
     if (!Cloud.configured || !Cloud.enabled()) return '';
     return `<section class="card" id="connCard"><div class="card-head"><h2>Connection requests</h2><span class="badge warn" id="connCountBadge" hidden></span><button class="btn right" id="connRefresh" type="button">Refresh</button></div>
       <p class="muted small">A tablet that signs in to the company cloud gets <b>no company data</b> until it is approved here. Tap <b>Issue code</b> and text or e-mail the code to that person; they type it on their tablet. A code works once, only for that request, for 10 minutes. Banned accounts and tablets are refused even with a code.</p>
-      <div id="connBody"><p class="muted">Loading…</p></div></section>`;
+      <div id="connBody"><p class="muted">Loading…</p></div>
+      <h3 class="conn-h" id="totpHead">Authenticator app <span class="muted small">(Google Authenticator)</span></h3><div id="totpBody"><p class="muted">Loading…</p></div></section>`;
   }
   function codeState(c) {
     if (!c) return '';
@@ -680,7 +682,70 @@
     $$('[data-conn]', box).forEach(b => b.onclick = () => connAction(b.dataset.conn, b.dataset.id, L));
     Cloud.refreshConnPending();
   }
-  function wireConnCard() { const r = $('#connRefresh'); if (r) r.onclick = loadConnCard; loadConnCard(); }
+  function wireConnCard() { const r = $('#connRefresh'); if (r) r.onclick = () => { loadConnCard(); loadTotp(); }; loadConnCard(); loadTotp(); }
+  /* ---------- Rev 1.12: Authenticator app for tablet approval (migration 006; every check is on the server) ----------
+     An Admin links Google Authenticator once (QR code). A tablet that is Waiting for approval can then type the code the Admin's phone
+     shows right now instead of waiting for Issue code. The secret is shown only during setup and is never stored on this tablet. */
+  async function loadTotp() {
+    const box = $('#totpBody'); if (!box) return;
+    let T;
+    try { T = await Cloud.totpStatus(); }
+    catch (e) { box.innerHTML = '<p class="store-warn">' + esc(navigator.onLine ? e.message : 'Offline – connect to the internet to manage the Authenticator.') + '</p>'; return; }
+    if (!$('#totpBody')) return;
+    const mine = T.me.active, others = T.admins.filter(a => !a.me);
+    box.innerHTML = (mine
+      ? '<p class="totp-on" id="totpState"><span class="badge done">On</span> Your Authenticator is set up (since ' + esc(fmtIso(mine.confirmedAt)) + ')' + (mine.uses ? ' · approved ' + mine.uses + ' tablet' + (mine.uses === 1 ? '' : 's') + ', last ' + esc(fmtIso(mine.lastUsedAt)) : ' · not used yet') + '.</p>' +
+        '<div class="uactions"><button class="btn" type="button" id="totpReenrollBtn">Set up on a new phone</button><button class="btn danger-outline" type="button" id="totpResetBtn">Turn off (reset)</button></div>'
+      : '<p id="totpState"><span class="badge off">Off</span> Link the <b>Google Authenticator</b> app on your phone once. After that, a tablet that is <b>Waiting for approval</b> can type the 6-digit code your phone shows right now – no need to tap Issue code.</p>' +
+        '<div class="uactions"><button class="btn primary" type="button" id="totpSetupBtn">Set up Authenticator</button></div>') +
+      (others.length ? '<div class="tablewrap"><table class="tbl conn"><thead><tr><th>Other Admins with an Authenticator</th><th>Set up</th><th>Last used</th><th></th></tr></thead><tbody>' +
+        others.map(a => '<tr><td><b>' + esc(a.displayName) + '</b><div class="muted small">' + esc(a.username) + '</div></td><td>' + esc(fmtIso(a.confirmedAt)) + '</td><td>' + esc(fmtIso(a.lastUsedAt) || '—') + '</td><td><button class="btn danger-outline" type="button" data-totpreset="' + esc(a.memberId) + '">Reset (lost phone)</button></td></tr>').join('') + '</tbody></table></div>' : '') +
+      '<p class="muted small">Codes change every 30 seconds and each one works once. Issue code and the e-mailed first-Admin code keep working. Lost phone? Another Admin taps <b>Reset (lost phone)</b>, or you tap <b>Turn off</b> here. Setup, reset and every approval are in the audit log.</p>';
+    const go = $('#totpSetupBtn') || $('#totpReenrollBtn'); if (go) go.onclick = () => totpEnroll(!!mine);
+    const rs = $('#totpResetBtn'); if (rs) rs.onclick = () => totpReset(null, 'your own Authenticator');
+    $$('[data-totpreset]', box).forEach(b => b.onclick = () => { const a = others.find(x => x.memberId === b.dataset.totpreset); totpReset(a.memberId, 'the Authenticator of ' + a.displayName); });
+  }
+  function totpQrSvg(uri) {
+    if (!self.qrcode) return '<p class="store-warn">QR code library missing – use "Show setup key".</p>';
+    const q = qrcode(0, 'M'); q.addData(uri); q.make();
+    return q.createSvgTag({cellSize: 8, margin: 16, scalable: true, alt: 'QR code for Google Authenticator'});
+  }
+  async function totpEnroll(again) {
+    if (!await requireAdmin(again ? 'Set up the Authenticator on a new phone' : 'Set up the Authenticator for tablet approval', USER.username)) return;
+    let B;
+    try { B = await Cloud.totpBegin(); } catch (e) { return modal('<h2>Not done</h2><p>' + esc(e.message) + '</p>', [{label: 'Close', value: 'cancel'}]); }
+    const key = B.secret.replace(/(.{4})/g, '$1 ').trim(), qr = totpQrSvg(B.uri);
+    let msg = '', bad = false, showKey = false;
+    try {
+      for (;;) {
+        const v = await modal('<h2>Set up Authenticator</h2>' +
+          (B.replaces ? '<p class="store-warn">Your old phone keeps working until this new one is verified; after that only the new phone works.</p>' : '') +
+          '<ol class="totp-steps"><li>On your phone open <b>Google Authenticator</b> and tap <b>+</b> › <b>Scan a QR code</b>.</li><li>Point the camera at this code.</li><li>Type the 6-digit code the app now shows for <b>Ram-Gear QC</b> and tap <b>Verify</b>.</li></ol>' +
+          '<div class="totp-qr" id="totpQr">' + qr + '</div>' +
+          '<p class="totp-keylink"><button class="btn ghost" type="button" id="totpKeyToggle" aria-expanded="' + showKey + '">' + (showKey ? 'Hide setup key' : 'Can\'t scan? Show setup key') + '</button></p>' +
+          '<div class="totp-key" id="totpKey" ' + (showKey ? '' : 'hidden') + '><p class="small">In the app tap <b>+</b> › <b>Enter a setup key</b>. Account name: <b>Ram-Gear QC (' + esc(B.account) + ')</b>. Key (spaces don\'t matter):</p><p class="totp-keytext" id="totpKeyText">' + esc(key) + '</p><p class="muted small">Type of key: <b>Time based</b>. Keep this key private – anyone who has it can approve tablets. It is not shown again.</p></div>' +
+          '<label class="fld"><span>Code from the app</span><input name="tcode" class="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" pattern="\\d{3} ?\\d{3}" placeholder="••• •••" required></label>' +
+          '<p class="' + (bad ? 'pin-error' : 'muted small') + '" role="status" id="totpMsg">' + esc(msg || 'The setup is finished only after one correct code. It must be done within 30 minutes.') + '</p>',
+          [{label: 'Cancel', value: 'cancel'}, {label: 'Verify', value: 'ok', cls: 'primary'}], {cls: 'totp-dlg', mandatory: true, onOpen: f => {
+            const t = $('#totpKeyToggle', f); t.onclick = () => { showKey = !showKey; $('#totpKey', f).hidden = !showKey; t.textContent = showKey ? 'Hide setup key' : 'Can\'t scan? Show setup key'; t.setAttribute('aria-expanded', showKey); };
+          }});
+        if (v !== 'ok') { toast('Authenticator not set up – nothing was changed'); return; }
+        const code = ($('#dlgForm').tcode.value || '').replace(/\s/g, '');
+        try {
+          const r = await Cloud.totpConfirm(code);
+          await audit(r.reenrolled ? 'Authenticator re-enrolled' : 'Authenticator enrolled', 'connection approval – ' + USER.username, 'done');
+          toast('Authenticator is set up – tablets can now be approved with its code', 4500); return;
+        } catch (e) { bad = true; msg = e.message; if (e.code === 'setup_expired' || e.code === 'no_pending') { await modal('<h2>Start again</h2><p>' + esc(e.message) + '</p>', [{label: 'Close', value: 'cancel'}]); return; } }
+      }
+    } finally { B = null; if (!$('#dlg').open) $('#dlgForm').innerHTML = ''; loadTotp(); }   // the setup key must not stay in the page
+  }
+  async function totpReset(memberId, what) {
+    if (!await confirmBox('Turn off the Authenticator?', 'This turns off <b>' + esc(what) + '</b>. Its codes stop working at once. Issue code still works, and it can be set up again at any time.', 'Turn off', true)) return;
+    if (!await requireAdmin('Reset Authenticator', what)) return;
+    try { await Cloud.totpReset(memberId); toast('Authenticator turned off'); }
+    catch (e) { await modal('<h2>Not done</h2><p>' + esc(e.message) + '</p>', [{label: 'Close', value: 'cancel'}]); }
+    loadTotp();
+  }
   async function connAction(act, id, L) {
     const req = L.requests.find(r => r.id === id), dev = L.devices.find(d => d.id === id), ban = L.bans.find(b => b.id === id);
     const fail = e => modal(`<h2>Not done</h2><p>${esc(e.message)}</p>`, [{label: 'Close', value: 'cancel'}]);

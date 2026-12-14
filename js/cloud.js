@@ -405,6 +405,9 @@ const Cloud = (() => {
   const conn = (action, body) => fn(action, body);
   const connList = () => conn('conn_list'), connIssue = requestId => conn('conn_issue', {requestId}), connDeny = requestId => conn('conn_deny', {requestId});
   const connBan = o => conn('conn_ban', o), connUnban = banId => conn('conn_unban', {banId}), connRevoke = deviceId => conn('conn_revoke', {deviceId});
+  /* Rev 1.12: Admin › Connection requests › Authenticator (migration 006). The secret comes back only from totpBegin, to draw the QR. */
+  const totpStatus = () => conn('conn_totp_status'), totpBegin = () => conn('conn_totp_begin');
+  const totpConfirm = code => conn('conn_totp_confirm', {code}), totpReset = memberId => conn('conn_totp_reset', {memberId});
   async function refreshConnPending() { try { connPending = (await fn('conn_summary')).pending || 0; connCheckedAt = Date.now(); emit(); } catch (e) { /* offline / not admin */ } return connPending; }
   const importUsers = users => fn('import_users', {users: users.map(remoteUser)});
   const upsertUser = (u, password) => fn('upsert_user', {user: remoteUser(u), password: password || undefined});
@@ -447,5 +450,5 @@ const Cloud = (() => {
   async function init(h) { hooks = {...hooks, ...h}; await loadCfg(); if (enabled()) start(); countPending(); return cfg; }
   return {configured, init, status, onProgress, cancelSync, onStatus: f => { listeners.add(f); f(status()); }, sync, soon, signIn, signOut, session, me, connect, disconnect,
     bootstrapped, bootstrap, importUsers, upsertUser, setOwnPassword, checkout, release, releaseAll, lockOf: (j, k) => LOCKS[`${j}:${k}`] || null,
-    isHeld: (j, k) => held.has(`${j}:${k}`), deviceId, ensureToken, requestJoin, joinStatus, verifyJoin, cancelJoin, connList, connIssue, connDeny, connBan, connUnban, connRevoke, refreshConnPending, tablets: () => TABLETS, enabled, countPending, resetState, emailFor, hash, card, searchCards, linkCard, readOnly, _state: getState};
+    isHeld: (j, k) => held.has(`${j}:${k}`), deviceId, ensureToken, requestJoin, joinStatus, verifyJoin, cancelJoin, connList, connIssue, connDeny, connBan, connUnban, connRevoke, totpStatus, totpBegin, totpConfirm, totpReset, refreshConnPending, tablets: () => TABLETS, enabled, countPending, resetState, emailFor, hash, card, searchCards, linkCard, readOnly, _state: getState};
 })();

@@ -134,7 +134,7 @@ footer{color:var(--steel);font-size:14px;text-align:center;margin-top:20px}
     <li>Type your username.</li>
     <li>Type your password or PIN.</li>
     <li>Type a Tablet ID for this device, for example <code>Shop Tablet 3</code> or <code>Office PC</code>.</li>
-    <li>Tap <b>Connect</b>. A new tablet shows <b>Waiting for approval</b>: ask your administrator for the 6-digit code and type it in, then wait while the company data downloads (see <a href="#connreq">Connection requests &amp; bans</a>).</li>
+    <li>Tap <b>Connect</b>. A new tablet shows <b>Waiting for approval</b>: ask your administrator for the 6-digit code and type it in, then wait while the company data downloads (see <a href="#connreq">Connection requests &amp; bans</a> · <a href="#authenticator">Authenticator</a>).</li>
     <li>Check that the cloud status in the top bar shows <b>☁ Synced</b> and a time.</li>
   </ol>
   <div class="note">Other people can sign in on this device with their own username and PIN. Accounts are the same on every tablet.</div>
@@ -148,6 +148,18 @@ footer{color:var(--steel);font-size:14px;text-align:center;margin-top:20px}
   </ol>
   <p><b>Deny</b> refuses a request. <b>Ban</b> blocks an account, username, e-mail, Tablet ID or device (IP is optional and weak). A banned person is refused even with a valid code and sees only "Connection not allowed. Contact your administrator." Use <b>Unban</b> in the <b>Banned</b> list, and <b>Revoke</b> in <b>Approved tablets</b> to cut a tablet off. Every code, approval, denial, ban, unban and revoke is in the audit log.</p>
   <div class="note">After the Rev 1.11 update every tablet must be approved once (the ☁ button shows <b>Needs approval</b>; tap it). The first Admin tablet gets its code by e-mail to the company notification address, because no approved Admin tablet exists yet to issue one.</div>
+  <h3 id="authenticator">Approve tablets with Google Authenticator (Rev 1.12)</h3>
+  <p>An Admin can link the <b>Google Authenticator</b> app (or any authenticator app) on their phone once. After that, a tablet that shows <b>Waiting for approval</b> can type the 6-digit code that phone shows right now – no need to tap <b>Issue code</b>. The cloud checks the code; the app on the tablet never sees the secret.</p>
+  <ol class="steps">
+    <li><b>Set it up (Admin, once):</b> tap the <b>☁</b> button at the top right to open <b>Admin &amp; settings</b>, scroll to <b>Connection requests</b>, and under <b>Authenticator app</b> tap <b>Set up Authenticator</b>. Re-enter your password or PIN.</li>
+    <li>On your phone open Google Authenticator, tap <b>+</b> › <b>Scan a QR code</b> and point it at the QR code on the screen. Can't scan? Tap <b>Can't scan? Show setup key</b> and in the app choose <b>Enter a setup key</b> (Time based).</li>
+    <li>Type the 6-digit code the app shows for <b>Ram-Gear QC</b> and tap <b>Verify</b>. The setup counts only after one correct code (within 30 minutes).</li>
+    <li><b>Approving a tablet:</b> the person on the new tablet sees a hint that an Authenticator code works. Read them the code your phone shows for Ram-Gear QC; they type it and tap <b>Connect</b>.</li>
+  </ol>
+  <p>Codes change every 30 seconds; the previous and next code are also accepted (phone clock up to 30 s off). <b>Each code works once</b>: if two tablets need approving, wait for the next code. Ten tries a minute per tablet at most. Banned accounts and tablets are refused even with a correct code.</p>
+  <p><b>New phone:</b> tap <b>Set up on a new phone</b> – the old phone keeps working until the new one is verified. <b>Lost phone:</b> another Admin taps <b>Reset (lost phone)</b> next to your name, or you tap <b>Turn off (reset)</b>. Disabling an Admin or taking away the Admin role turns their Authenticator off for good. <b>Issue code</b>, the e-mailed first-Admin code and the recovery from the SQL editor still work. Setup, reset and every approval are in the audit log (never the secret).</p>
+  <div class="note">Approving needs the internet on the waiting tablet (it always does). The phone itself does not need internet, but its clock must be right – set the date &amp; time to automatic.</div>
+
 </section>
 
 <section class="card" id="firefox">

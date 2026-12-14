@@ -6,6 +6,9 @@
 // the rg_* SQL functions (service role); the SQL does all checks, codes, rate limits and audit rows.
 // Optional secrets for the owner's e-mail notice (Resend): RESEND_API_KEY, NOTIFY_EMAIL, NOTIFY_FROM. Unset = no e-mail, never an error.
 // No address is written in this file.
+// Rev 1.12 – Authenticator approval (migration 006): an Admin links an authenticator app (conn_totp_* actions); a waiting tablet may
+// then type the current 6-digit Authenticator code instead of an issued code. The secret stays in the database (SECURITY DEFINER SQL
+// does the RFC 6238 check); this function only passes it through once, at enrollment, and never logs request or response bodies.
 import { createClient } from "npm:@supabase/supabase-js@2";
 
 const URL_ = Deno.env.get("SUPABASE_URL")!;
@@ -99,6 +102,12 @@ const CONN_MSG: Record<string, string> = {
   self: "You can't ban or revoke the tablet or account you are using right now.",
   bad_ban: "Choose what to ban and enter a value.",
   no_ban: "That ban was already lifted.",
+  reused: "That Authenticator code was already used. Wait for the next code (they change every 30 seconds) and try again.",
+  wrong_totp: "That code is not right. Type the current code from the administrator's Authenticator app, or ask for a code with Issue code.",
+  no_pending: "Start the Authenticator setup again (tap Set up Authenticator).",
+  setup_expired: "The setup took longer than 30 minutes. Start it again.",
+  wrong_setup: "That code is not right. Type the 6-digit code the app shows now for Ram-Gear QC (check the phone's clock is set automatically).",
+  no_totp: "No Authenticator is set up for that account.",
 };
 function connOut(r: any) {
   if (r && r.ok === false) return out({ ok: false, code: r.error, error: CONN_MSG[r.error] || r.error, left: r.left }, r.error === "banned" ? 403 : 200);
@@ -119,6 +128,11 @@ async function notifyOwner(subject: string, lines: string[]) {
     if (!r.ok) { console.log("rg-admin: e-mail notice failed", r.status, (await r.text()).slice(0, 300)); return false; }
     return true;
   } catch (e) { console.log("rg-admin: e-mail notice failed", e instanceof Error ? e.message : String(e)); return false; }
+}
+// Rev 1.12: tell a waiting tablet whether an Admin's Authenticator code can approve it
+async function withTotp(r: any) {
+  if (r && r.ok !== false && r.status !== "approved") r.totp = (await rpc("rg_totp_available", {})) === true;
+  return r;
 }
 async function connAction(action: string, body: any, req: Request) {
   const user = await callerUser(req), hash = await deviceHash(req), email = user.email || null;
@@ -142,9 +156,9 @@ async function connAction(action: string, body: any, req: Request) {
           APP_URL]);
       }
     }
-    return connOut(r);
+    return connOut(await withTotp(r));
   }
-  if (action === "conn_status") return connOut(await rpc("rg_conn_status", { ...base, p_email: email }));
+  if (action === "conn_status") return connOut(await withTotp(await rpc("rg_conn_status", { ...base, p_email: email })));
   if (action === "conn_verify") return connOut(await rpc("rg_conn_verify", { ...base, p_code: String(body.code || "").slice(0, 20), p_email: email }));
   if (action === "conn_cancel") return connOut(await rpc("rg_conn_cancel", base));
   const ab = { ...base, p_email: email };
@@ -154,6 +168,10 @@ async function connAction(action: string, body: any, req: Request) {
   if (action === "conn_deny") return connOut(await rpc("rg_admin_deny", { ...ab, p_request: body.requestId }));
   if (action === "conn_ban") return connOut(await rpc("rg_admin_ban", { ...ab, p_kind: body.kind || null, p_value: body.value ?? null, p_reason: body.reason || null, p_request: body.requestId || null }));
   if (action === "conn_unban") return connOut(await rpc("rg_admin_unban", { ...ab, p_ban: body.banId }));
+  if (action === "conn_totp_status") return connOut(await rpc("rg_totp_admin_status", ab));
+  if (action === "conn_totp_begin") return connOut(await rpc("rg_totp_admin_begin", ab));
+  if (action === "conn_totp_confirm") return connOut(await rpc("rg_totp_admin_confirm", { ...ab, p_code: String(body.code || "").slice(0, 20) }));
+  if (action === "conn_totp_reset") return connOut(await rpc("rg_totp_admin_reset", { ...ab, p_member: body.memberId ? String(body.memberId) : null }));
   if (action === "conn_revoke") return connOut(await rpc("rg_admin_revoke", { ...ab, p_device: body.deviceId }));
   throw new Fail("unknown action");
 }

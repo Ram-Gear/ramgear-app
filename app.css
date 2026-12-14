@@ -389,3 +389,13 @@ dialog.join-wait .infobar{margin:8px 0 12px}
 .tbl.conn tr.req-pending td{background:#fffaf0}
 .tbl.conn .uactions{display:flex;gap:6px;flex-wrap:wrap}
 
+
+/* Rev 1.12: Authenticator setup (Admin › Connection requests) */
+.totp-qr{display:flex;justify-content:center;margin:6px 0 4px}
+.totp-qr svg{width:min(320px,80vw);height:auto;background:#fff;border:1px solid #C9D6DC;border-radius:10px}
+.totp-keylink{text-align:center;margin:4px 0}
+.totp-key{background:#F3F7F9;border:1px solid #C9D6DC;border-radius:10px;padding:8px 12px;margin-bottom:8px}
+.totp-keytext{font:700 20px/1.4 ui-monospace,Menlo,Consolas,monospace;letter-spacing:2px;word-break:break-all;user-select:all;color:#1D2B33;margin:4px 0}
+.totp-steps{margin:4px 0 8px 20px;padding:0}
+.totp-steps li{margin:2px 0}
+dialog.totp-dlg{max-width:560px}
