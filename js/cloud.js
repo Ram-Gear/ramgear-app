@@ -9,8 +9,28 @@ const Cloud = (() => {
   const BUCKET = C.bucket || 'ramgear-files', FN = C.adminFunction || 'rg-admin', LOCK_MIN = 30;
   let sb = null, cfg = null, running = null, again = false, timer = null, lastError = '', lastSyncAt = 0, pending = 0, online = navigator.onLine, problem = '';
   const LOCKS = {}, listeners = new Set(), held = new Map();
+  /* Rev 1.10.6: progress reports for the "Connecting…" screen, and a way to stop a running sync between records. */
+  let onProg = null, cancelled = false;
+  const tick = msg => { if (cancelled) throw new Error('Cancelled'); if (onProg) onProg(msg); };
+  const onProgress = fn => { onProg = fn; return () => { if (onProg === fn) onProg = null; }; };
+  async function cancelSync() { cancelled = true; inflight.forEach(a => a.abort()); if (running) await Promise.race([running.catch(() => {}), new Promise(r => setTimeout(r, 5000))]); }
   let TABLETS = [], hooks = {tablet: () => '', user: () => null, onRemote: () => {}, audit: async () => {}};
-  const client = () => sb || (sb = supabase.createClient(C.url, C.publishableKey, {auth: {persistSession: true, autoRefreshToken: true, storageKey: 'rg-cloud-auth'}}));
+  /* Rev 1.10.6: every request to the cloud has a time limit. Before, a request that never answered (weak Wi-Fi, a stalled
+     photo download) made the first-run "Connect to company cloud" screen wait forever ("Working… keep this screen open"),
+     and left the sync marked as running so later syncs just waited on it. A timeout now fails the request with a clear message. */
+  const REQ_MS = C.requestTimeoutMs || 60000, FILE_MS = C.fileTimeoutMs || 120000;   // js/config.js may override (tests use short limits)
+  const inflight = new Set();   // requests in progress, so cancelSync() can stop them at once
+  function timedFetch(input, init = {}) {
+    const url = typeof input === 'string' ? input : (input && input.url) || '', ms = /\/storage\/v1\//.test(url) ? FILE_MS : REQ_MS;
+    const ac = new AbortController(); let timedOut = false; inflight.add(ac);
+    if (init.signal) { if (init.signal.aborted) ac.abort(); else init.signal.addEventListener('abort', () => ac.abort(), {once: true}); }
+    const t = setTimeout(() => { timedOut = true; ac.abort(); }, ms);   // also bounds reading the body; aborting a finished request does nothing
+    return fetch(input, {...init, signal: ac.signal}).catch(e => {
+      if (timedOut) throw new Error(`The company cloud did not answer within ${ms / 1000} seconds. Check the internet connection and try again.`);
+      throw e;
+    }).finally(() => inflight.delete(ac));
+  }
+  const client = () => sb || (sb = supabase.createClient(C.url, C.publishableKey, {auth: {persistSession: true, autoRefreshToken: true, storageKey: 'rg-cloud-auth'}, global: {fetch: timedFetch}}));
   const norm = u => String(u || '').trim().toLowerCase();
   const hex = s => Array.from(new TextEncoder().encode(s)).map(b => b.toString(16).padStart(2, '0')).join('');
   const emailFor = u => `u${hex(norm(u))}@users.invalid`;   // same mapping as the Edge Function
@@ -36,7 +56,7 @@ const Cloud = (() => {
   async function session() { if (!configured) return null; try { const {data} = await client().auth.getSession(); return data.session; } catch (e) { return null; } }
   async function fn(action, body = {}) {
     const s = await session();
-    const r = await fetch(`${C.url}/functions/v1/${FN}`, {method: 'POST', headers: {'Content-Type': 'application/json', apikey: C.publishableKey,
+    const r = await timedFetch(`${C.url}/functions/v1/${FN}`, {method: 'POST', headers: {'Content-Type': 'application/json', apikey: C.publishableKey,
       Authorization: `Bearer ${s ? s.access_token : C.publishableKey}`}, body: JSON.stringify({action, ...body})});
     const j = await r.json().catch(() => ({ok: false, error: `HTTP ${r.status}`}));
     if (!r.ok || !j.ok) throw new Error(j.error || `HTTP ${r.status}`);
@@ -51,7 +71,7 @@ const Cloud = (() => {
     if (error && /invalid login credentials/i.test(error.message)) {
       try { await fn('activate', {username: norm(username), password: secret}); ({data, error} = await client().auth.signInWithPassword(creds)); } catch (e) { error = e; }
     }
-    if (error) throw new Error(/invalid login|wrong username/i.test(error.message) ? 'Wrong username or password/PIN for the cloud account.' : error.message);
+    if (error) { const wrong = /invalid login|wrong username/i.test(error.message); throw Object.assign(new Error(wrong ? 'Wrong username or password/PIN for the cloud account.' : error.message), {credentials: wrong}); }
     return data.session;
   }
   async function signOut() { if (!configured) return; await releaseAll(); try { await client().auth.signOut({scope: 'local'}); } catch (e) { /* offline */ } emit(); }
@@ -157,6 +177,7 @@ const Cloud = (() => {
   async function rowsSince(table, st) {
     const out = []; let since = st.cur[table] ? new Date(Date.parse(st.cur[table]) - 60000).toISOString() : '1970-01-01T00:00:00Z';
     for (;;) {
+      tick(`Downloading ${table}…`);
       const {data, error} = await client().from(table).select('*').gt('updated_at', since).order('updated_at').limit(500);
       if (error) throw new Error(`${table}: ${error.message}`);
       out.push(...data); if (data.length < 500) break; since = data[data.length - 1].updated_at;
@@ -165,7 +186,7 @@ const Cloud = (() => {
     return out;
   }
   async function pullMembers(st) {
-    const rows = await rowsSince('members', st), local = await DB.all('users');
+    const rows = await rowsSince('members', st), local = await DB.all('users'); tick('Downloading user accounts…');
     for (const m of rows) {
       const cur = local.find(u => u.id === m.id);
       for (const dup of local.filter(u => u.username === m.username && u.id !== m.id)) await DB.del('users', dup.id);   // same person, cloud id wins
@@ -179,21 +200,27 @@ const Cloud = (() => {
   async function pull(st) {
     const H = st.h, changed = [];
     await pullMembers(st);
-    for (const r of await rowsSince('customers', st)) {
+    const rows_customers = await rowsSince('customers', st); let n_customers = 0;
+    for (const r of rows_customers) {
+      tick(`Downloading customers ${++n_customers} of ${rows_customers.length}…`);
       const k = `customers:${r.id}`, local = await DB.get('customers', r.id);
       if (r.deleted) { if (local && H[k] !== undefined && hash(plain(local)) === H[k]) { await DB.sys.del('customers', r.id); changed.push(['customer', r.id]); } delete H[k]; continue; }   // local edits / never-synced records are kept (and pushed again)
       const h = hash(r.data); if (H[k] === h) continue;
       if (local && H[k] !== undefined && hash(plain(local)) !== H[k]) continue;   // changed here too: this tablet's version is pushed next
       await DB.sys.put('customers', r.data); H[k] = h; changed.push(['customer', r.id]); hooks.onRemote('customer', r.id, null, r.data);
     }
-    for (const r of await rowsSince('jobs', st)) {
+    const rows_jobs = await rowsSince('jobs', st); let n_jobs = 0;
+    for (const r of rows_jobs) {
+      tick(`Downloading jobs ${++n_jobs} of ${rows_jobs.length}…`);
       const k = `jobs:${r.id}`, local = await DB.get('jobs', r.id);
       if (r.deleted) { if (local && H[k] !== undefined && hash(plain(jobCore(local))) === H[k]) { await DB.sys.deleteJob(r.id); changed.push(['job', r.id]); hooks.onRemote('jobdeleted', r.id); } delete H[k]; continue; }
       const h = hash(r.data); if (H[k] === h) continue;
       if (local && H[k] !== undefined && hash(plain(jobCore(local))) !== H[k]) continue;
       await DB.sys.put('jobs', {...r.data, forms: (local && local.forms) || {}}); H[k] = h; changed.push(['job', r.id]); hooks.onRemote('job', r.id, null, r.data);
     }
-    for (const r of await rowsSince('forms', st)) {
+    const rows_forms = await rowsSince('forms', st); let n_forms = 0;
+    for (const r of rows_forms) {
+      tick(`Downloading forms ${++n_forms} of ${rows_forms.length}…`);
       LOCKS[`${r.job_id}:${r.form_key}`] = r.lock_tablet && Date.parse(r.lock_until) > Date.now() ? {tablet: r.lock_tablet, name: r.lock_tablet_name, user: r.lock_user, until: Date.parse(r.lock_until)} : null;
       const k = `forms:${r.job_id}:${r.form_key}`, h = hash(r.data); if (H[k] === h) continue;
       const job = await DB.get('jobs', r.job_id); if (!job) continue;
@@ -202,7 +229,9 @@ const Cloud = (() => {
       job.forms = job.forms || {}; job.forms[r.form_key] = r.data; await DB.sys.put('jobs', job); H[k] = h; changed.push(['form', r.job_id, r.form_key]);
       hooks.onRemote('form', r.job_id, r.form_key, r.data);
     }
-    for (const r of await rowsSince('files', st)) {
+    const rows_files = await rowsSince('files', st); let n_files = 0;
+    for (const r of rows_files) {
+      tick(`Downloading photos and PDFs ${++n_files} of ${rows_files.length}…`);
       const store = (r.meta && r.meta._store) || (r.kind === 'pdf' ? 'docs' : 'photos'), k = `files:${r.id}`;
       if (r.deleted) { if (H[k] !== undefined && await DB.get(store, r.id)) { await DB.sys.del(store, r.id); changed.push(['file', r.job_id]); hooks.onRemote('file', r.job_id); } delete H[k]; delete H['blob:' + r.id]; continue; }
       const {_store, _blobs = [], ...meta} = r.meta || {}, h = hash({meta, bf: _blobs});
@@ -216,7 +245,8 @@ const Cloud = (() => {
       }
       await DB.sys.put(store, rec); H[k] = h; H['blob:' + r.id] = 1; changed.push(['file', r.job_id]); hooks.onRemote('file', r.job_id);
     }
-    for (const r of await rowsSince('audit', st)) { if (!H['audit:' + r.id]) { if (!await DB.get('audit', r.id)) await DB.put('audit', r.data); H['audit:' + r.id] = 1; } }
+    const rows_audit = await rowsSince('audit', st); let n_audit = 0;
+    for (const r of rows_audit) { if (++n_audit % 50 === 0) tick(`Downloading history ${n_audit} of ${rows_audit.length}…`); if (!H['audit:' + r.id]) { if (!await DB.get('audit', r.id)) await DB.put('audit', r.data); H['audit:' + r.id] = 1; } }
     const {data: tabs} = await client().from('tablets').select('*').order('last_seen_at', {ascending: false}); TABLETS = tabs || [];
     await saveState(st);
     return changed;
@@ -257,6 +287,7 @@ const Cloud = (() => {
   async function sync(reason) {
     if (!enabled()) return {skipped: 'off'};
     if (running) { again = true; return running; }
+    cancelled = false;
     running = (async () => {
       let result = {};
       do {
@@ -364,7 +395,7 @@ const Cloud = (() => {
     } catch (e) { return null; }
   }
   async function init(h) { hooks = {...hooks, ...h}; await loadCfg(); if (enabled()) start(); countPending(); return cfg; }
-  return {configured, init, status, onStatus: f => { listeners.add(f); f(status()); }, sync, soon, signIn, signOut, session, me, connect, disconnect,
+  return {configured, init, status, onProgress, cancelSync, onStatus: f => { listeners.add(f); f(status()); }, sync, soon, signIn, signOut, session, me, connect, disconnect,
     bootstrapped, bootstrap, importUsers, upsertUser, setOwnPassword, checkout, release, releaseAll, lockOf: (j, k) => LOCKS[`${j}:${k}`] || null,
     isHeld: (j, k) => held.has(`${j}:${k}`), deviceId, tablets: () => TABLETS, enabled, countPending, resetState, emailFor, hash, card, searchCards, linkCard, readOnly, _state: getState};
 })();

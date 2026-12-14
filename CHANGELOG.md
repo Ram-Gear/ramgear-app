@@ -2,6 +2,14 @@
 
 The revision number lives in `js/version.js` (see README › *Revision number*).
 
+## Rev 1.10.6 – 2026-12-14 (build 2026-12-14.1) – first-run "Connect to company cloud" can no longer hang
+
+- **Bug:** on a new tablet, **Connect to company cloud** signed in, then showed "Connecting… Working… keep this screen open" and never moved on; a manual browser refresh reached the sign-in screen. **Cause:** the join downloads the whole company (accounts, customers, jobs, then every photo and PDF, one after another) behind a screen with no progress, no time limit and no Cancel. The user accounts arrive first and are saved on the tablet, so when any one request stalled (weak Wi-Fi, a photo download that never answered) the screen waited forever, and a refresh then found accounts on the tablet and showed the sign-in screen with the rest half-downloaded. A stalled request also kept the sync marked as running, so later syncs just waited on it.
+- **Fix:** every cloud request now has a time limit (60 s; 120 s for a photo or PDF download) and fails with a clear message. The Connecting screen shows what it is doing ("Downloading photos and PDFs 12 of 250…"), has **Cancel** and **Continue in background** (opens the app as soon as the accounts are on the tablet; the rest keeps downloading and the cloud chip shows it), gives up by itself after 150 s without progress, and is always closed, whether the join succeeds, fails, is cancelled or stalls.
+- Any failure shows **Could not connect** with the reason and **Retry** (carries on where it stopped, nothing to retype) or **Back**. Back and Cancel clear what the failed join had downloaded (only on a tablet that had no users, customers or jobs when it started), so the first-run screen starts clean. A wrong username or password goes back to the sign-in form with the message, as before.
+- After a successful join the app signs in and opens the home screen by itself. Existing tablets (Admin › Cloud sync › Connect / Re-upload) get the same request time limits.
+- Tested in headless Chromium against a local mock of the cloud (no live project): normal join, 120-photo join with progress, a download that never answers, Retry, Cancel, Continue in background, no-progress stall, wrong password, plain first-run admin, existing-tablet connect.
+
 ## Rev 1.10.5 – 2026-11-19 (build 2026-11-19.1) – photo gallery navigation
 
 - Tapping a form photo still opens the same full-size viewer (close button, caption and label). When a form (or the job folder) has more than one photo, the viewer now has previous and next arrows, a counter such as **3 / 12**, left/right swipe, and the keyboard arrow keys, so you can go through all photos on that screen in order without closing the viewer. Arrows are hidden at the first and last photo; a single photo has no arrows.

@@ -427,43 +427,90 @@
     const pb = $('#cloudProblem'); if (pb) { pb.hidden = !(s.problem && s.lastError); pb.textContent = s.problem ? s.lastError : ''; }
     const rb = $('#cloudReuploadBtn'); if (rb) rb.classList.toggle('primary', s.problem === 'reset' || s.problem === 'nomember');
   }
-  async function cloudProgress(title, work) {
-    const dlg = modal(`<h2>${esc(title)}</h2><p class="muted" id="cloudProg">Working… keep this screen open.</p>`, [], {mandatory: true, noFocus: true});
-    try { return await work(); } finally { const d = $('#dlg'); if (d.open) d.close('cancel'); await dlg; }
+  /* Rev 1.10.6: the "Connecting…" overlay can no longer hang. It shows what is happening (from Cloud.onProgress), has a Cancel
+     button, gives up with a clear message when nothing has progressed for stallMs, and is always closed when the work ends
+     (success, error, cancel or stall). opts.background (optional): async () => value | null; when given, a "Continue in background"
+     button appears and finishes the screen with that value (the sync keeps running and the cloud chip shows its status). */
+  async function cloudProgress(title, work, opts = {}) {
+    const stallMs = opts.stallMs || 150000, close = () => { const d = $('#dlg'); if (d.open) d.close('cancel'); };
+    const hint = Number.isFinite(stallMs) ? `<p class="muted small">If it stops moving it gives up by itself after ${Math.round(stallMs / 1000)} seconds${opts.cancel !== false ? ', or tap Cancel' : ''}.</p>` : '';
+    let beat = Date.now(), watch = null, unsub = () => {}, finish, fail;
+    const say = t => { beat = Date.now(); const el = $('#cloudProg'); if (el && t) el.textContent = t; };
+    const guard = new Promise((res, rej) => { finish = res; fail = rej; });
+    const dlg = modal(`<h2>${esc(title)}</h2><p class="muted" id="cloudProg" role="status">Working… keep this screen open.</p>${hint}`, [], {mandatory: true, noFocus: true, onOpen: f => {
+      const bar = $('.dlg-actions', f); if (!bar) return;
+      const add = (label, cls, fn) => { const b = document.createElement('button'); b.type = 'button'; b.className = 'btn ' + cls; b.textContent = label; b.onclick = fn; bar.appendChild(b); };
+      if (opts.background) add('Continue in background', '', async () => { const v = await opts.background().catch(() => null); if (v) finish(v); else say('Still downloading the user accounts – one moment…'); });
+      if (opts.cancel !== false) add('Cancel', '', () => fail(Object.assign(new Error('Cancelled'), {cancelled: true})));
+    }});
+    watch = setInterval(() => { if (Date.now() - beat > stallMs) fail(new Error(`Nothing has happened for ${Math.round(stallMs / 1000)} seconds, so the connection was stopped. The internet connection may be weak or the company cloud may be busy.`)); }, 2000);
+    unsub = Cloud.onProgress(say);
+    const job = Promise.resolve().then(() => work({say})); job.catch(() => {});   // an abandoned job's late error is not reported
+    try { return await Promise.race([job, guard]); }
+    catch (e) { await Cloud.cancelSync().catch(() => {}); throw e; }
+    finally { clearInterval(watch); unsub(); close(); await Promise.race([dlg, new Promise(r => setTimeout(r, 1500))]); }
   }
   const cloudErr = (title, e) => modal(`<h2>${esc(title)}</h2><p>${esc(e.message || e)}</p><p class="muted small">Check the internet connection and try again.</p>`, [{label: 'Close', value: 'cancel'}]);
   /* New tablet: sign in with an existing cloud account and download users + data. */
   async function cloudJoin() {
-    let err = '', prev = {u: '', t: TABLET};
+    let err = '', prev = {u: '', t: TABLET}, again = null;
+    const h0 = await DB.health().catch(() => null), fresh = !!h0 && !h0.users && !h0.customers && !h0.jobs;   // first-run: nothing local yet
     for (;;) {
-      const v = await modal(`<h2>Connect to company cloud</h2><p class="muted">Sign in with <b>your existing username and password/PIN</b> (the same you use on the other tablets). Accounts, customers, jobs, photos and saved PDFs are downloaded to this tablet, and changes sync automatically from now on.</p>
+      let uname, secret, tablet;
+      if (again) { ({uname, secret, tablet} = again); again = null; }   // Retry: same sign-in, nothing to retype
+      else {
+        const v = await modal(`<h2>Connect to company cloud</h2><p class="muted">Sign in with <b>your existing username and password/PIN</b> (the same you use on the other tablets). Accounts, customers, jobs, photos and saved PDFs are downloaded to this tablet, and changes sync automatically from now on.</p>
         <label class="fld"><span>Username</span><input name="cuser" required autocomplete="username" autocapitalize="none" spellcheck="false" value="${esc(prev.u)}"></label>
         ${secretInput('csecret', 'Password or PIN', 'current-password')}
         ${!TABLET ? tabletInput(prev.t) : ''}
         ${err ? `<p class="pin-error" role="alert">${esc(err)}</p>` : ''}`,
-        [{label: 'Back', value: 'cancel'}, {label: 'Connect', value: 'ok', cls: 'primary'}], {mandatory: true});
-      if (v !== 'ok') return null;
-      const f = $('#dlgForm'), uname = Auth.norm(f.cuser.value), secret = f.csecret.value, tablet = f.tablet ? f.tablet.value.trim() : TABLET;
-      prev = {u: uname, t: tablet};
-      if (!uname || !secret) { err = 'Enter your username and password/PIN.'; continue; }
-      if (!tablet) { err = 'Enter a Tablet ID for this device (e.g. Shop Tablet 3).'; continue; }
-      if (!navigator.onLine) { err = 'This tablet is offline. Connect to Wi-Fi first.'; continue; }
+          [{label: 'Back', value: 'cancel'}, {label: 'Connect', value: 'ok', cls: 'primary'}], {mandatory: true});
+        if (v !== 'ok') return null;
+        const f = $('#dlgForm'); uname = Auth.norm(f.cuser.value); secret = f.csecret.value; tablet = f.tablet ? f.tablet.value.trim() : TABLET;
+        prev = {u: uname, t: tablet};
+        if (!uname || !secret) { err = 'Enter your username and password/PIN.'; continue; }
+        if (!tablet) { err = 'Enter a Tablet ID for this device (e.g. Shop Tablet 3).'; continue; }
+        if (!navigator.onLine) { err = 'This tablet is offline. Connect to Wi-Fi first.'; continue; }
+      }
+      const localUser = async () => { const lu = await Auth.byUsername(uname); return lu && await Auth.verify(lu, secret) ? lu : null; };
       try {
-        const u = await cloudProgress('Connecting…', async () => {
+        const u = await cloudProgress('Connecting…', async ({say}) => {
+          say('Signing in…');
           await Cloud.signIn(uname, secret);
           await saveTablet(tablet);
           await Cloud.connect({email: uname});
+          say('Downloading company data…');
           const r = await Cloud.sync('join'); if (r.error) throw new Error(r.error);
-          const lu = await Auth.byUsername(uname);
-          if (!lu || !await Auth.verify(lu, secret)) throw new Error('Signed in, but the account could not be set up on this tablet. Ask an Admin to reset your password/PIN.');
+          const lu = await localUser();
+          if (!lu) throw new Error('Signed in, but the account could not be set up on this tablet. Ask an Admin to reset your password/PIN.');
           return lu;
-        });
+        }, {background: localUser, stallMs: (self.RG_CONFIG.cloud || {}).joinStallMs});
         await DB.put('settings', {key: 'accounts', createdAt: Date.now(), by: 'cloud join'});
         storageStatus(true);
         startSession(u); await audit('Tablet connected to cloud', `${tablet} – signed in as ${u.username}`, 'done'); if (tablet) await audit('Tablet ID set', tablet, 'done');
-        toast('Connected – company data downloaded'); return u;
-      } catch (e) { await Cloud.disconnect().catch(() => {}); err = e.message; }
+        toast(Cloud.status().running ? 'Connected – company data is still downloading in the background' : 'Connected – company data downloaded', 4500); return u;
+      } catch (e) {
+        await Cloud.disconnect().catch(() => {});
+        if (e.cancelled) { await rollbackJoin(fresh); err = ''; continue; }
+        if (e.credentials) { await rollbackJoin(fresh); err = e.message; continue; }   // wrong username / password: back to the form with the message
+        // a failed step never leaves the screen hanging: say what went wrong and offer Retry (resumes where it stopped) or Back
+        const c = await modal(`<h2>Could not connect</h2><p>${esc(e.message || e)}</p><p class="muted small">Check the internet connection, then tap <b>Retry</b>. Retry carries on where it stopped. <b>Back</b> returns to the sign-in form and clears anything that was already downloaded.</p>`,
+          [{label: 'Back', value: 'cancel'}, {label: 'Retry', value: 'retry', cls: 'primary'}], {mandatory: true});
+        if (c === 'retry') { again = {uname, secret, tablet}; continue; }
+        await rollbackJoin(fresh); err = e.message;
+      }
     }
+  }
+  /* Back / Cancel on a failed or stopped first-run join: this device had no users, customers or jobs before the join began, so
+     whatever it holds now came from the join. Remove it (and the sync bookmarks) so setup starts clean and a later join re-downloads everything. */
+  async function rollbackJoin(fresh) {
+    if (!fresh) return;
+    try {
+      for (const st of ['users', 'customers', 'photos', 'docs', 'audit']) for (const r of await DB.all(st)) await DB.sys.del(st, r.id);
+      for (const j of await DB.all('jobs')) await DB.sys.deleteJob(j.id);
+      for (const k of ['syncstate', 'cloud', 'accounts']) await DB.sys.del('settings', k);
+      Auth.setSession(null);
+    } catch (e) { console.warn('rollback after failed cloud join', e); }
   }
   /* Existing tablet (signed-in Admin): connect and upload this tablet's data. The very first tablet also needs the setup code. */
   async function cloudConnect(opts = {}) {
@@ -495,7 +542,7 @@
           await Cloud.connect({email: USER.username, reupload: true});   // always upload everything this device has (Rev 1.4.1)
           const r = await Cloud.sync(re ? 'reupload' : 'connect'); if (r.error) throw new Error(r.error);
           return {imported, mine};
-        });
+        }, {cancel: false, stallMs: Infinity});
         await audit(re ? 'All data re-uploaded to cloud' : 'Tablet connected to cloud', `${TABLET} – ${first ? 'first tablet (cloud Admin created)' : 'joined'}; users: ${res.imported.map(x => `${x.username} ${x.result}`).join(', ') || 'none'}`, 'done');
         toast(re ? 'Re-upload finished – the cloud has everything from this device' : 'Connected – this tablet now syncs with the cloud', 4500); renderSettings(); return;
       } catch (e) { if (!re) await Cloud.disconnect().catch(() => {}); err = e.message; }
