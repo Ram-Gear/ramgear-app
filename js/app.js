@@ -705,28 +705,49 @@
     const rs = $('#totpResetBtn'); if (rs) rs.onclick = () => totpReset(null, 'your own Authenticator');
     $$('[data-totpreset]', box).forEach(b => b.onclick = () => { const a = others.find(x => x.memberId === b.dataset.totpreset); totpReset(a.memberId, 'the Authenticator of ' + a.displayName); });
   }
-  function totpQrSvg(uri) {
-    if (!self.qrcode) return '<p class="store-warn">QR code library missing – use "Show setup key".</p>';
-    const q = qrcode(0, 'M'); q.addData(uri); q.make();
-    return q.createSvgTag({cellSize: 8, margin: 16, scalable: true, alt: 'QR code for Google Authenticator'});
+  /* Rev 1.12.1: the QR code is a fixed-size <img> (SVG data URL, GIF data URL if the SVG can't be shown) instead of an inline <svg>
+     that depended on CSS min()/flex sizing – on some tablet browsers that collapsed to nothing. Any failure returns ok:false, never throws. */
+  function totpQr(uri) {
+    if (!self.qrcode) return {ok: false, why: 'The QR code library did not load.'};
+    let lastErr = null;
+    for (const ec of ['M', 'L']) for (const type of [0, 8, 10, 12, 14]) {   // 0 = smallest that fits; the others only matter if a build ever rejects it
+      try {
+        const q = qrcode(type, ec); q.addData(uri); q.make();
+        const svg = q.createSvgTag({cellSize: 8, margin: 16, scalable: true}).replace(/<description[^>]*>[^<]*<\/description>/, '');
+        return {ok: true, svg: 'data:image/svg+xml;base64,' + btoa(svg), gif: q.createDataURL(8, 16)};
+      } catch (e) { lastErr = e; }
+    }
+    return {ok: false, why: 'The QR code could not be drawn (' + ((lastErr && lastErr.message) || 'unknown error') + ').'};
   }
   async function totpEnroll(again) {
     if (!await requireAdmin(again ? 'Set up the Authenticator on a new phone' : 'Set up the Authenticator for tablet approval', USER.username)) return;
     let B;
     try { B = await Cloud.totpBegin(); } catch (e) { return modal('<h2>Not done</h2><p>' + esc(e.message) + '</p>', [{label: 'Close', value: 'cancel'}]); }
-    const key = B.secret.replace(/(.{4})/g, '$1 ').trim(), qr = totpQrSvg(B.uri);
-    let msg = '', bad = false, showKey = false;
+    const key = B.secret.replace(/(.{4})/g, '$1 ').trim(), qr = totpQr(B.uri);
+    let msg = '', bad = false, showKey = !qr.ok;   // no QR -> the setup key is open from the start
     try {
       for (;;) {
         const v = await modal('<h2>Set up Authenticator</h2>' +
           (B.replaces ? '<p class="store-warn">Your old phone keeps working until this new one is verified; after that only the new phone works.</p>' : '') +
           '<ol class="totp-steps"><li>On your phone open <b>Google Authenticator</b> and tap <b>+</b> › <b>Scan a QR code</b>.</li><li>Point the camera at this code.</li><li>Type the 6-digit code the app now shows for <b>Ram-Gear QC</b> and tap <b>Verify</b>.</li></ol>' +
-          '<div class="totp-qr" id="totpQr">' + qr + '</div>' +
+          (qr.ok ? '<div class="totp-qr" id="totpQr"><img id="totpQrImg" width="320" height="320" alt="QR code for Google Authenticator" src="' + qr.svg + '"></div>'
+            : '<p class="store-warn" id="totpQrFail" role="alert"><b>No QR code could be shown.</b> ' + esc(qr.why) + ' Use the setup key below instead.</p>') +
+          '<p class="muted small" id="totpQrBad" hidden role="alert"></p>' +
           '<p class="totp-keylink"><button class="btn ghost" type="button" id="totpKeyToggle" aria-expanded="' + showKey + '">' + (showKey ? 'Hide setup key' : 'Can\'t scan? Show setup key') + '</button></p>' +
           '<div class="totp-key" id="totpKey" ' + (showKey ? '' : 'hidden') + '><p class="small">In the app tap <b>+</b> › <b>Enter a setup key</b>. Account name: <b>Ram-Gear QC (' + esc(B.account) + ')</b>. Key (spaces don\'t matter):</p><p class="totp-keytext" id="totpKeyText">' + esc(key) + '</p><p class="muted small">Type of key: <b>Time based</b>. Keep this key private – anyone who has it can approve tablets. It is not shown again.</p></div>' +
           '<label class="fld"><span>Code from the app</span><input name="tcode" class="code-input" inputmode="numeric" autocomplete="one-time-code" maxlength="7" pattern="\\d{3} ?\\d{3}" placeholder="••• •••" required></label>' +
           '<p class="' + (bad ? 'pin-error' : 'muted small') + '" role="status" id="totpMsg">' + esc(msg || 'The setup is finished only after one correct code. It must be done within 30 minutes.') + '</p>',
           [{label: 'Cancel', value: 'cancel'}, {label: 'Verify', value: 'ok', cls: 'primary'}], {cls: 'totp-dlg', mandatory: true, onOpen: f => {
+            const img = $('#totpQrImg', f);
+            if (img) {
+              const fallback = () => {
+                if (img.dataset.gif) { img.removeAttribute('data-gif'); img.src = qr.gif; return; }   // first try the GIF version of the same code
+                img.hidden = true; const m = $('#totpQrBad', f); m.hidden = false; m.className = 'store-warn';
+                m.innerHTML = '<b>The QR code could not be shown on this screen.</b> Use the setup key below: in Google Authenticator tap + › Enter a setup key.';
+                showKey = true; $('#totpKey', f).hidden = false; $('#totpKeyToggle', f).textContent = 'Hide setup key';
+              };
+              img.dataset.gif = '1'; img.onerror = fallback; if (img.complete && !img.naturalWidth) fallback();
+            }
             const t = $('#totpKeyToggle', f); t.onclick = () => { showKey = !showKey; $('#totpKey', f).hidden = !showKey; t.textContent = showKey ? 'Hide setup key' : 'Can\'t scan? Show setup key'; t.setAttribute('aria-expanded', showKey); };
           }});
         if (v !== 'ok') { toast('Authenticator not set up – nothing was changed'); return; }

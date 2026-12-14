@@ -391,8 +391,8 @@ dialog.join-wait .infobar{margin:8px 0 12px}
 
 
 /* Rev 1.12: Authenticator setup (Admin › Connection requests) */
-.totp-qr{display:flex;justify-content:center;margin:6px 0 4px}
-.totp-qr svg{width:min(320px,80vw);height:auto;background:#fff;border:1px solid #C9D6DC;border-radius:10px}
+.totp-qr{text-align:center;margin:6px 0 4px}
+.totp-qr img{width:320px;height:320px;max-width:100%;background:#fff;border:1px solid #C9D6DC;border-radius:10px;display:inline-block;image-rendering:pixelated}   /* Rev 1.12.1: plain fixed-size image, no flex / min() sizing */
 .totp-keylink{text-align:center;margin:4px 0}
 .totp-key{background:#F3F7F9;border:1px solid #C9D6DC;border-radius:10px;padding:8px 12px;margin-bottom:8px}
 .totp-keytext{font:700 20px/1.4 ui-monospace,Menlo,Consolas,monospace;letter-spacing:2px;word-break:break-all;user-select:all;color:#1D2B33;margin:4px 0}

@@ -2,6 +2,13 @@
 
 The revision number lives in `js/version.js` (see README › *Revision number*).
 
+## Rev 1.12.1 – 2026-12-14 (build 2026-12-14.4) – fix: blank QR code on the Set up Authenticator screen
+
+- **Fixed:** on some tablets the QR code on **Set up Authenticator** showed as an empty space. It was an inline SVG sized by CSS (`min()`, flex, `height:auto`), which several tablet browsers collapse to nothing. It is now a fixed 320 × 320 picture (SVG data URL, with a GIF fallback), tried with error correction M, then L.
+- **Safer:** if the QR code cannot be drawn or shown for any reason, the screen says so and opens **setup key** by itself, so setup can always be finished by typing the key. The setup key was never affected.
+- No database or rg-admin change: only app files (index/app.js/app.css/version).
+- Tested on a local copy only: the QR shown on screen is read back from a screenshot and must decode to the otpauth address; a forced QR failure still shows the setup key; all earlier suites re-run.
+
 ## Rev 1.12 – 2026-12-14 (build 2026-12-14.3) – approve tablets with Google Authenticator
 
 - **New:** an Admin can link Google Authenticator (any RFC 6238 app) under **Admin › Connection requests › Authenticator app** › **Set up Authenticator**: a QR code (`otpauth://totp/Ram-Gear%20QC:<username>?…&issuer=Ram-Gear%20QC`), a **Can't scan? Show setup key** toggle, and a **Verify** box – the setup counts only after one correct code. **Set up on a new phone**, **Turn off (reset)**, and **Reset (lost phone)** for other Admins. Admin password/PIN is asked again before setup and reset.
